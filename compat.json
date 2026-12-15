@@ -1,0 +1,8 @@
+{
+  "webuiVersion": "1.0.0",
+  "tabbyapi": {
+    "repository": "https://github.com/theroyallab/tabbyAPI",
+    "commit": "9c601088440e225979cc217473a767878beb024b",
+    "exllamav3MinVersion": "1.7.3"
+  }
+}

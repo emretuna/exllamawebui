@@ -115,8 +115,7 @@ export default function Shell() {
         body: { host: on ? '0.0.0.0' : '127.0.0.1' },
       })
       if (on && r.tailscale_ip) {
-        setDraftBase(`http://${r.tailscale_ip}:${accessPort}`)
-        toast.success(`Exposure on: after restarting TabbyAPI, this browser connects via ${r.tailscale_ip} — press Save`)
+        toast.success(`Exposure on — restart TabbyAPI to apply; other devices connect via http://${r.tailscale_ip}:${accessPort}`)
       } else {
         toast.success(on ? 'Exposure on — restart TabbyAPI to apply' : 'Local-only saved — restart TabbyAPI to apply')
       }

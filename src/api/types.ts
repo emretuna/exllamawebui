@@ -31,17 +31,31 @@ export interface ChatStreamChoice {
 export interface ChatStreamChunk {
   choices?: ChatStreamChoice[]
   usage?: UsageStats | null
+  error?: { message?: string } | string | null
   [k: string]: unknown
 }
 export interface CompletionStreamChoice {
   text?: string
   index?: number
   finish_reason?: string | null
+  eos_reason?: string | null
+  stop_str?: string | null
   [k: string]: unknown
 }
 export interface CompletionStreamChunk {
   choices?: CompletionStreamChoice[]
   usage?: UsageStats | null
+  error?: { message?: string } | string | null
+  timings?: CompletionTimings | null
+  prompt_progress?: { processed_tokens?: number; total_tokens?: number; processed?: number; total?: number; [k: string]: unknown } | null
+  [k: string]: unknown
+}
+export interface CompletionTimings {
+  predicted_n?: number
+  predicted_per_second?: number
+  prompt_n?: number
+  cache_n?: number
+  prompt_per_second?: number
   [k: string]: unknown
 }
 

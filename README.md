@@ -1,13 +1,16 @@
 # ExllamaWebui
 
-A React frontend for a local [TabbyAPI](https://github.com/theroyallab/tabbyAPI)
-inference server (ExLlamaV3, OpenAI-compatible). It covers the built-in UI's
-chat/notebook/status surface plus admin panels for LoRA, templates, tokens,
-embeddings, Hugging Face download, decisions/SystemOne, metrics/health, and
-the Kobold API. The built-in TabbyAPI UI at `/ui/` is unchanged and keeps
-working alongside this app.
+A React frontend for a local [TabbyAPI](https://github.com/theroyallab/tabbyAPI) server (ExLlamaV3, OpenAI-compatible). It covers chat, notebook, and status, plus admin panels for adapters, templates, tokens, embeddings, decisions, metrics, and Kobold. The built-in TabbyAPI UI at `/ui/` keeps working alongside this app.
 
-## Quick install (unattended script)
+## Install (one-liner)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/emretuna/exllamawebui/main/install.sh | bash
+```
+
+Windows: run this inside **Git Bash** (not PowerShell/cmd). The installer is a bash script. Linux: any terminal. The one-liner creates `./exllamawebui/` in your current directory (run it elsewhere and you get a second suite there) holding `config.toml`, `ExllamaWebui/`, and `tabbyAPI/`, then asks a handful of questions and opens the dashboard.
+
+Alternative: clone first (the suite dir is then the clone's parent folder):
 
 ```bash
 git clone https://github.com/emretuna/exllamawebui.git
@@ -15,47 +18,72 @@ cd ExllamaWebui
 ./install.sh
 ```
 
-Windows: run this inside **Git Bash** (not PowerShell/cmd) — the installer is a
-bash script. macOS/Linux: any terminal.
+`install.sh` asks up front (every answer also has a flag; impatient users can press Enter through everything, or pass `--yes`):
 
-`install.sh` asks up front (every answer also has a flag, and answers are
-remembered in `<suite>/.exllamawebui-install.env`):
-
-1. Install method: native Python venv, or Docker
+1. How it runs: `[1]` no Docker (recommended) · `[2]` TabbyAPI in Docker,
+   dashboard on this PC · `[3]` TabbyAPI and dashboard in Docker
 2. GPU library (`cu12` / `cu13` / `rocm`; Docker ROCm also asks for gfx targets)
-3. Docker only: build the pinned source, or use the published ghcr.io image
-4. Backend port (default 5000)
-5. Launch and open the WebUI when done? (default yes)
+3. TabbyAPI API port: clients such as SillyTavern connect to this (default 5000)
+4. Dashboard port: `http://localhost:<port>` in your browser (default 5173)
+5. Admin key for the dashboard (Enter = generate a random key)
+6. Open the dashboard when done? (default yes)
 
-It then provisions missing prerequisites (Git, Node.js ≥ 20, Python 3.12 for
-native installs, or Docker), clones TabbyAPI at the pinned compatible commit
-(see `compat.json`) side-by-side in a suite layout (`ExllamaWebui/` +
-`tabbyAPI/` in one parent folder), installs dependencies, writes a minimal
-`tabbyAPI/config.yml` only if none exists, builds the WebUI, launches both,
-and opens the browser at the pre-authenticated URL
-(`http://localhost:5173/#key=…&baseUrl=…`).
+It then provisions missing prerequisites (Git; Node.js ≥ 20 for the host dashboard; Python 3.12 for native installs; or Docker), clones TabbyAPI at the pinned compatible commit (see `compat.json`), renders `tabbyAPI/config.yml` + `tabbyAPI/api_tokens.yml` from `config.toml`, builds and launches everything, and opens the dashboard. The installer stores answers in `<suite>/config.toml`, the single user-facing config (precedence: flag > `config.toml` > default):
 
-Useful flags: `./install.sh --yes` (all defaults, fully unattended),
-`--method docker --docker-source pinned`, `--backend-port 5001`,
-`--no-launch`, `--reconfigure`. Relaunch later without reinstalling:
+```toml
+# ExllamaWebui suite config. Edit, then run ./start.sh (or ./install.sh) to apply.
+# More TabbyAPI options: tabbyAPI/config.yml · detailed settings: the dashboard's Admin pages.
 
-```bash
-./install.sh --launch-only
+[tabbyapi]
+port = 5000          # API port: what clients (SillyTavern, apps, scripts) connect to
+host = "127.0.0.1"   # "0.0.0.0" = reachable from other devices on your network
+api_key = ""         # empty = the random key generated at install (see tabbyAPI/api_tokens.yml)
+admin_key = ""       # empty = generated at install; the dashboard signs in with it
+
+[webui]
+port = 5173          # dashboard: http://localhost:<port>
+
+[install]
+method = "native"    # "native" = no Docker · "docker" = TabbyAPI in Docker, dashboard on this PC · "docker-all" = both in Docker
+gpu_lib = "cu12"     # "cu12" | "cu13" | "rocm" (rocm: Linux only)
+rocm_targets = ""    # rocm only, e.g. "gfx1100" or "gfx1100,gfx1201"; required for Docker + rocm
+docker_source = "pinned"   # "pinned" = build the tested TabbyAPI commit · "published" = ghcr.io image
+launch = true        # open the dashboard after install/start
 ```
 
-Update flow: `git pull` in `ExllamaWebui/`, then `./install.sh` — remembered
-choices make it unattended: the backend is synced to the new pinned commit,
-dependencies are refreshed, the WebUI is rebuilt, and both relaunch with the
-browser reopened.
+On launch, the installer detects the server PC's graphics card (GPU) and its VRAM (video memory), RAM (system memory), CPU, and core count. The dashboard shows them in a spec card and uses them for fit badges and recommendations.
 
-Docker note: on Windows/macOS Docker Desktop is a GUI app — the installer can
-install it but cannot reliably start its daemon; it polls for 120 s, then
-prints start instructions. ROCm (native or Docker) is Linux-only.
+Edit `config.toml`, then relaunch (re-renders TabbyAPI's config and the dashboard's runtime API URL without reinstalling):
+
+```bash
+cd <suite> && ./start.sh
+```
+
+Update flow: re-run the one-liner (it fast-forwards the existing checkout), or `git pull` in `ExllamaWebui/` and `./start.sh`; run `./install.sh` when the pinned backend or dependencies should be refreshed.
+
+Flags (`./install.sh --help` for the full list):
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--method native\|docker\|docker-all` | `native` | no Docker · TabbyAPI in Docker · both in Docker |
+| `--gpu-lib cu12\|cu13\|rocm` | `cu12` (`rocm` on Linux with `/dev/kfd`) | GPU library |
+| `--rocm-targets "<gfx…>"` | none | required for Docker + ROCm |
+| `--host H` | `127.0.0.1` | bind host for API and dashboard |
+| `--api-port N` | `5000` | TabbyAPI API port (clients connect here) |
+| `--webui-port N` | `5173` | dashboard port |
+| `--api-key K` / `--admin-key K` | generated at install | TabbyAPI keys (see `tabbyAPI/api_tokens.yml`) |
+| `--docker-source pinned\|published` | `pinned` | build the tested commit, or the ghcr.io image |
+| `--install-dir DIR` | suite dir | where the suite lives |
+| `--yes` | none | all defaults, fully unattended |
+| `--no-launch` | none | install/build only, do not launch or open the browser |
+| `--launch-only` | none | only (re)render configs and launch (what `start.sh` runs) |
+| `--reconfigure` | none | re-ask the questions instead of `config.toml` values |
+
+Docker notes: needs Compose ≥ 2.24.4 (Docker Desktop 4.27+) for the port override. On Windows, Docker Desktop is a GUI app. The installer can install it but cannot reliably start its daemon; it polls for 120 s, then prints start instructions. ROCm (native or Docker) is Linux-only.
 
 ## Manual / dev run
 
-Against an already-running TabbyAPI (start it per TabbyAPI's own docs, e.g.
-`start.bat`/`start.py`; default `http://127.0.0.1:5000`):
+Against an already-running TabbyAPI (start it per TabbyAPI's own docs, e.g. `start.bat`/`start.py`; default `http://127.0.0.1:5000`):
 
 ```bash
 npm install
@@ -68,21 +96,19 @@ npm run lint
 
 ## Connection setup
 
-Settings (`baseUrl`, `apiKey`, theme, markdown mode) are stored in
-`localStorage` under `tabby-ui.settings` — the same key/shape the built-in UI
-uses, so keys carry over between the two clients.
+The app stores settings (`baseUrl`, `apiKey`, markdown mode) in `localStorage` under `tabby-ui.settings`, the same key the built-in UI uses, so keys carry over between the two clients. This app's own theme choice (System/Light/Dark, header menu) is stored separately under `exllamawebui.theme`; the built-in UI's `theme` value is preserved unchanged.
 
-- Easiest: open the `http://localhost:5173/#key=<admin key>&baseUrl=…` link
-  the installer prints (also the form TabbyAPI prints at startup for `/ui/`).
-  The fragment is adopted, persisted, and stripped from the address bar.
-- Or use **Connection** in the top bar: set the base URL (default
-  `http://127.0.0.1:5000`) and your API/admin key.
+The app stores chats under `exllamawebui.chat.v2` (images in IndexedDB) and migrate automatically from the v1 format on first launch. Send a chat with Ctrl+Enter (Enter inserts a newline).
 
-For the browser to call the backend cross-origin, TabbyAPI's
-`network.allowed_origins` must permit the WebUI origin. The installer writes
-`allowed_origins: ["http://localhost:5173"]` into a fresh `config.yml`; for a
-purely local setup `["*"]` (the TabbyAPI default) also works. If chats fail
-with network errors, check that setting and restart TabbyAPI.
+- Easiest: open the `http://localhost:5173/#key=<admin key>` link the
+  installer opens in your browser (no key is printed). The API URL now comes
+  from `config.toml` via the dashboard's runtime config, so a plain bookmark
+  of `http://localhost:5173/` works too. The `#key=` fragment is adopted,
+  persisted, and stripped from the address bar.
+- Or use **Connection** in the header: set the base URL (default
+  `http://127.0.0.1:5000`, or the configured API URL) and your API/admin key.
+
+For the browser to call the backend cross-origin, TabbyAPI's `network.allowed_origins` must permit the WebUI origin. The installer manages it from `config.toml` (`webui.port`/`tabbyapi.host`), writing `["http://localhost:<webui_port>", "http://127.0.0.1:<webui_port>"]` (plus the host origin when the host is not loopback) into `tabbyAPI/config.yml` on every install/start. If chats fail with network errors, check that setting and restart TabbyAPI.
 
 ### API key vs admin key
 
@@ -94,14 +120,13 @@ with network errors, check that setting and restart TabbyAPI.
   an “Admin key required” hint when the key is not admin. With
   `disable_auth` on the server, the permission endpoint reports admin.
 
+## Sign in
+
+Opening the app shows a sign-in screen before any dashboard content. A TabbyAPI key is required for every request: the admin key also unlocks model loading and downloads, an api key is enough for chat (keys are in `api_tokens.yml` in the TabbyAPI folder, and the server prints both when it starts). **Keep me signed in for 30 days** stores the login in the browser for 30 days; left unchecked, the login lasts until the browser is closed. The `#key=<admin key>` link the server/installer prints is a one-click remembered login (30 days). A key already saved by the built-in UI stays signed in. Use **Sign out** in the header to end the session.
+
 ## Pinned backend compatibility
 
-`compat.json` pins the TabbyAPI commit this WebUI release is tested against
-(`webuiVersion` 1.0.0 → TabbyAPI `9c601088440e225979cc217473a767878beb024b`).
-TabbyAPI has no git tags, so compatibility is pinned by commit SHA. The
-Admin → health panel shows the pin; the running backend's commit is not
-exposed by its serviceinfo, so no match/mismatch is claimed there. See
-`MAINTAINING.md` for the upstream-alignment procedure.
+`compat.json` pins the TabbyAPI commit this WebUI release is tested against (`webuiVersion` 1.0.0 → TabbyAPI `9c601088440e225979cc217473a767878beb024b`). TabbyAPI has no git tags, so compatibility is pinned by commit SHA. The Admin → health panel shows the pin; the running backend's commit is not exposed by its serviceinfo, so no match/mismatch is claimed there. See `MAINTAINING.md` for the upstream-alignment procedure.
 
 ## Feature map
 
@@ -109,14 +134,20 @@ exposed by its serviceinfo, so no match/mismatch is claimed there. See
 |---|---|---|
 | `/` Chat | Streaming chat, sessions (browser-local), images, sampler panel, override presets | `POST /v1/chat/completions`, `GET /v1/sampling/overrides`, `POST /v1/sampling/override/switch|unload` |
 | `/notebook` | Raw-text editor, Step/Generate, continuations | `POST /v1/completions`, `POST /v1/continuations` |
-| `/status` | Live jobs/cache/token rates, job inspector, schema-driven model load/unload/save, YAML load-config box | `GET /v1/status`, `GET /v1/status/jobs/{id}` (+cancel), `GET/POST /v1/model*`, `GET /props` |
-| `/admin` | Health/serviceinfo, LoRA, templates + apply-template preview, tokens, embeddings, HF download, decisions, SystemOne, metrics, Kobold tester | `/health`, `/.well-known/serviceinfo`, `/metrics`, `/v1/lora*`, `/v1/template*`, `/v1/apply-template`, `/v1/token/*`, `/v1/model/embedding*`, `/v1/embeddings`, `/v1/download`, `/v1/decisions`, `/v1/systemone`, `/api/v1/*`, `/api/extra/*` |
+| `/status` | Live tab (jobs/cache/token rates, job inspector sheet) and Models tab (schema-driven model load/unload/save, YAML load-config box; Add from Hugging Face (exllamav3 search, download to the server's model folder)) | `GET /v1/status`, `GET /v1/status/jobs/{id}` (+cancel), `GET/POST /v1/model*`, `GET /props`, `POST /v1/download` |
+| `/admin` | Health/serviceinfo overview | `/health`, `/.well-known/serviceinfo`, `/openapi.json`, `/redoc` |
+| `/admin/loras` | LoRA list, per-LoRA load with scaling, unload all | `/v1/loras`, `/v1/lora`, `/v1/lora/load|unload` |
+| `/admin/templates` | Templates, switch/unload, apply-template preview | `/v1/templates`, `/v1/template/switch|unload`, `/v1/apply-template` |
+| `/admin/tokens` | Token encode (text or chat messages) and decode | `/v1/token/encode`, `/v1/token/decode` |
+| `/admin/embeddings` | Embedding model load/unload and tester | `/v1/model/embedding*`, `/v1/embeddings` |
+| `/admin/download` | Redirects to `/status?tab=models` | n/a |
+| `/admin/decisions` | Decisions tester (predicate/choice/score) | `/v1/decisions` |
+| `/admin/systemone` | SystemOne tester | `/v1/systemone` |
+| `/admin/metrics` | Raw `/metrics` output | `/metrics` |
+| `/admin/kobold` | Kobold probe, generate/stream/abort/check, token count | `/api/v1/*`, `/api/extra/*` |
 
-Full operation-by-operation mapping (including pre-decided alias/stub skips):
-[`docs/coverage.md`](docs/coverage.md).
+Full operation-by-operation mapping (including pre-decided alias/stub skips): [`docs/coverage.md`](docs/coverage.md).
 
 ## Coexistence with the built-in UI
 
-`network.web_ui: true` in TabbyAPI keeps the built-in `/ui/` client working.
-Both share `tabby-ui.settings`; chat sessions/notebook text in this WebUI are
-browser-local under `exllamawebui.*` keys and don't touch built-in storage.
+`network.web_ui: true` in TabbyAPI keeps the built-in `/ui/` client working. Both share `tabby-ui.settings`; chat sessions/notebook text in this WebUI are browser-local under `exllamawebui.*` keys and don't touch built-in storage.

@@ -47,6 +47,23 @@ describe('api error mapping', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 500, statusText: 'Server Error' })))
     await expect(api('/v1/x')).rejects.toMatchObject({ status: 500 })
   })
+  it('falls back to the session key when the settings key is blank', async () => {
+    const prev = settings.apiKey
+    settings.apiKey = ''
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) =>
+        k === 'exllamawebui.session' ? JSON.stringify({ apiKey: 'sesskey', permission: 'api', expiresAt: null }) : null,
+      setItem: () => {},
+      removeItem: () => {},
+    })
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await api('/v1/model')
+    const init = (fetchMock.mock.calls[0] as unknown[])[1] as { headers: Record<string, string> }
+    expect(init.headers.Authorization).toBe('Bearer sesskey')
+    settings.apiKey = prev
+    vi.unstubAllGlobals()
+  })
   it('sends bearer key when set', async () => {
     const prev = settings.apiKey
     settings.apiKey = 'sekrit'

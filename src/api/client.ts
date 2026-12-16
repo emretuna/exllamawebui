@@ -1,5 +1,5 @@
 // Ported from tabbyAPI/endpoints/ui/static/shared.js (api/apiUrl/sseData).
-import { settings } from '../settings'
+import { resolveLogin, settings } from '../settings'
 
 export class ApiError extends Error {
   status: number
@@ -34,7 +34,11 @@ export interface ApiOpts {
 
 export async function api(path: string, { method = 'GET', body, signal }: ApiOpts = {}): Promise<Response> {
   const headers: Record<string, string> = {}
-  if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`
+  // Fall back to the session key: a sign-out in another tab can blank the shared
+  // settings key while this tab's session record remains (requests would go out
+  // unauthenticated and 401 with "Please provide an API key").
+  const key = settings.apiKey || resolveLogin()?.apiKey
+  if (key) headers.Authorization = `Bearer ${key}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const res = await fetch(apiUrl(path), {
     method,

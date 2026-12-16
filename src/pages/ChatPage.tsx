@@ -1,141 +1,327 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import rehypeKatex from 'rehype-katex'
-import rehypeHighlight from 'rehype-highlight'
-import { api, apiJson, describeError, sseData } from '../api/client'
-import type { ChatMessageIn, ChatStreamChunk, SamplerOverrideListResponse, UsageStats } from '../api/types'
-import SamplerPanel from '../components/SamplerPanel'
-import { samplerParams, type SamplerValues } from '../sampler'
-import { useApp, ADMIN_HINT } from '../appContext'
-import { announceModelChange, settings, updateSettings } from '../settings'
+import { toast } from 'sonner'
+import { MoreHorizontal, PanelLeft, Plus, SlidersHorizontal } from 'lucide-react'
+import { api, describeError, sseData } from '@/api/client'
+import type { ChatStreamChunk } from '@/api/types'
+import { useApp } from '@/appContext'
+import OverridePresetCard from '@/components/OverridePresetCard'
+import SamplerPanel from '@/components/SamplerPanel'
+import type { SamplerOverrideEntry, SamplerValues } from '@/sampler'
+import { samplerParams } from '@/sampler'
+import ChatComposer from '@/components/chat/ChatComposer'
+import type { PendingImage } from '@/components/chat/ChatComposer'
+import ChatThread from '@/components/chat/ChatThread'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+import {
+  Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
+} from '@/components/ui/sheet'
+import { buildChatMessages, emptyChatAcc, reduceChatChunk } from '@/lib/chatStream'
+import type { ChatAcc } from '@/lib/chatStream'
+import { CHAT_CURRENT_KEY, loadSessions, newSession, saveSessions } from '@/lib/chatStore'
+import type { ChatSession } from '@/lib/chatStore'
+import { deleteImage, getImage, putImage } from '@/lib/imageStore'
+import { settings, updateSettings } from '@/settings'
 
-interface Msg { role: string; content: string; reasoning?: string; imageDataUrls?: string[]; finishReason?: string | null; usage?: UsageStats | null }
-interface Session { id: string; title: string; createdAt: number; updatedAt: number; systemPrompt: string; messages: Msg[] }
-
-const KEY = 'exllamawebui.chat.v1'
-const CUR_KEY = 'exllamawebui.chat.currentId'
 const IMG_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp']
 const MAX_IMG = 20 * 1024 * 1024
+const MAX_PIXELS = 50_000_000
+const SIDEBAR_KEY = 'exllamawebui.chat.sidebar'
 
-function loadSessions(): Session[] {
-  try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(KEY) ?? '[]')
-    return Array.isArray(parsed) ? (parsed as Session[]) : []
-  } catch { return [] }
+function readDataUrl(file: File): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<string>()
+  const r = new FileReader()
+  r.onload = () => resolve(String(r.result))
+  r.onerror = () => reject(r.error)
+  r.readAsDataURL(file)
+  return promise
 }
-function newSession(): Session {
-  const now = Date.now()
-  return { id: crypto.randomUUID(), title: 'New chat', createdAt: now, updatedAt: now, systemPrompt: '', messages: [] }
+
+function imagePixels(dataUrl: string): Promise<number> {
+  const { promise, resolve } = Promise.withResolvers<number>()
+  const img = new Image()
+  img.onload = () => resolve(img.naturalWidth * img.naturalHeight)
+  img.onerror = () => resolve(0)
+  img.src = dataUrl
+  return promise
 }
 
 export default function ChatPage() {
-  const { isAdmin, modelName, refreshModel } = useApp()
-  const [sessions, setSessions] = useState<Session[]>(() => loadSessions())
-  const [currentId, setCurrentId] = useState<string>(() => localStorage.getItem(CUR_KEY) ?? '')
+  const { modelName } = useApp()
+  const [sessions, setSessions] = useState<ChatSession[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [currentId, setCurrentId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(CHAT_CURRENT_KEY) ?? ''
+    } catch {
+      return ''
+    }
+  })
   const [draft, setDraft] = useState('')
-  const [images, setImages] = useState<string[]>([])
-  const [imgError, setImgError] = useState<string | null>(null)
+  const [pending, setPending] = useState<PendingImage[]>([])
   const [values, setValues] = useState<SamplerValues>({})
-  const [rawText, setRawText] = useState<Record<string, string>>({})
+  const [overrides, setOverrides] = useState<Record<string, SamplerOverrideEntry> | null>(null)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [presets, setPresets] = useState<string[]>([])
-  const [preset, setPreset] = useState('')
   const [markdown, setMarkdown] = useState(settings.markdown)
-  const [renaming, setRenaming] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [showSessions, setShowSessions] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_KEY) !== 'closed'
+    } catch {
+      return true
+    }
+  })
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const persistNotified = useRef(false)
 
   const current = sessions.find((s) => s.id === currentId) ?? sessions[0] ?? null
 
   useEffect(() => {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(sessions))
-      if (current) localStorage.setItem(CUR_KEY, current.id)
-    } catch { /* full/blocked storage: session lives in memory */ }
-  }, [sessions, current])
-
-  useEffect(() => {
-    void apiJson<SamplerOverrideListResponse>('/v1/sampling/overrides')
-      .then((r) => { setPresets(r.presets ?? []); if (r.selected_preset) setPreset(r.selected_preset) })
-      .catch(() => {})
+    let cancelled = false
+    void loadSessions()
+      .then((loadedSessions) => {
+        if (cancelled) return
+        setSessions(loadedSessions)
+        setLoaded(true)
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded(true)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
-  const patchCurrent = (patch: Partial<Session>) => {
-    if (!current) return
-    setSessions((ss) => ss.map((s) => (s.id === current.id ? { ...s, ...patch, updatedAt: Date.now() } : s)))
+  useEffect(() => {
+    if (!loaded) return
+    try {
+      saveSessions(sessions)
+      if (current) localStorage.setItem(CHAT_CURRENT_KEY, current.id)
+    } catch {
+      if (!persistNotified.current) {
+        persistNotified.current = true
+        toast.error("Chats can't be saved in this browser")
+      }
+    }
+  }, [sessions, current, loaded])
+
+  const toggleSessions = () => {
+    setShowSessions((v) => {
+      const next = !v
+      try {
+        localStorage.setItem(SIDEBAR_KEY, next ? 'open' : 'closed')
+      } catch {
+        // storage unavailable
+      }
+      return next
+    })
   }
-  const patchMessages = (msgs: Msg[]) => patchCurrent({ messages: msgs })
+
+  const patchCurrent = useCallback(
+    (patch: Partial<ChatSession>) => {
+      if (!current) return
+      const id = current.id
+      setSessions((ss) => ss.map((s) => (s.id === id ? { ...s, ...patch, updatedAt: Date.now() } : s)))
+    },
+    [current],
+  )
 
   const createChat = () => {
     const s = newSession()
     setSessions((ss) => [s, ...ss])
     setCurrentId(s.id)
-    setDraft(''); setImages([]); setError(null)
+    setDraft('')
+    setPending([])
+    setRenamingId(null)
+  }
+
+  const selectSession = (id: string) => {
+    setCurrentId(id)
+    setDraft('')
+    setPending([])
+    setRenamingId(null)
+  }
+
+  const commitRename = (id: string) => {
+    const title = renameDraft.trim()
+    if (title) setSessions((ss) => ss.map((s) => (s.id === id ? { ...s, title, updatedAt: Date.now() } : s)))
+    setRenamingId(null)
+  }
+
+  const confirmDelete = () => {
+    if (!deletingId) return
+    const id = deletingId
+    setSessions((ss) => ss.filter((s) => s.id !== id))
+    if (currentId === id) {
+      setCurrentId('')
+      setDraft('')
+      setPending([])
+    }
+    setDeletingId(null)
+    setRenamingId(null)
   }
 
   const addFiles = async (files: FileList | File[]) => {
-    setImgError(null)
     for (const f of Array.from(files)) {
-      if (!IMG_TYPES.includes(f.type)) { setImgError(`Rejected ${f.name}: only PNG/JPEG/WebP/GIF/BMP allowed`); continue }
-      if (f.size > MAX_IMG) { setImgError(`Rejected ${f.name}: over 20 MB`); continue }
-      const { promise, resolve, reject } = Promise.withResolvers<string>()
-      const r = new FileReader(); r.onload = () => resolve(String(r.result)); r.onerror = () => reject(r.error); r.readAsDataURL(f)
-      const url = await promise
-      setImages((v) => [...v, url])
+      if (!IMG_TYPES.includes(f.type)) {
+        toast.error(`Rejected ${f.name}: only PNG/JPEG/WebP/GIF/BMP`)
+        continue
+      }
+      if (f.size > MAX_IMG) {
+        toast.error(`Rejected ${f.name}: over 20 MB`)
+        continue
+      }
+      let dataUrl: string
+      try {
+        dataUrl = await readDataUrl(f)
+      } catch {
+        toast.error(`Rejected ${f.name}: could not be read`)
+        continue
+      }
+      const pixels = await imagePixels(dataUrl)
+      if (pixels > MAX_PIXELS) {
+        toast.error(`Rejected ${f.name}: over 50 megapixels`)
+        continue
+      }
+      const id = crypto.randomUUID()
+      try {
+        await putImage(id, dataUrl)
+      } catch {
+        toast.error("Chats can't be saved in this browser")
+        continue
+      }
+      setPending((v) => [...v, { id, name: f.name, type: f.type, size: f.size }])
     }
   }
 
+  const removePending = (id: string) => {
+    setPending((v) => v.filter((p) => p.id !== id))
+    void deleteImage(id).catch(() => {})
+  }
+
+  const updateAssistant = (sessionId: string, acc: ChatAcc) => {
+    setSessions((ss) =>
+      ss.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              updatedAt: Date.now(),
+              messages: s.messages.map((m, i) =>
+                i === s.messages.length - 1
+                  ? { ...m, content: acc.content, reasoning: acc.reasoning || undefined, finishReason: acc.finishReason, usage: acc.usage ?? m.usage }
+                  : m,
+              ),
+            }
+          : s,
+      ),
+    )
+  }
+
   const send = async () => {
-    if (!current || busy || (!draft.trim() && images.length === 0)) return
-    setError(null)
-    const userMsg: Msg = { role: 'user', content: draft, imageDataUrls: images.length ? [...images] : undefined }
-    const historyMsgs: Msg[] = [...current.messages, userMsg]
-    const out: ChatMessageIn[] = []
-    if (current.systemPrompt.trim()) out.push({ role: 'system', content: current.systemPrompt })
-    for (const m of historyMsgs) {
-      if (m.imageDataUrls?.length) {
-        const parts: ChatMessageIn['content'] = [
-          ...(m.content ? [{ type: 'text' as const, text: m.content }] : []),
-          ...m.imageDataUrls.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
-        ]
-        out.push({ role: m.role, content: parts, ...(m.reasoning ? { reasoning_content: m.reasoning } : {}) })
-      } else {
-        out.push({ role: m.role, content: m.content, ...(m.reasoning ? { reasoning_content: m.reasoning } : {}) })
-      }
+    if (!current || busy || (!draft.trim() && pending.length === 0)) return
+    const sessionId = current.id
+    const draftSnapshot = draft
+    const pendingSnapshot = [...pending]
+    const userMsg = {
+      role: 'user' as const,
+      content: draftSnapshot,
+      ...(pendingSnapshot.length ? { imageIds: pendingSnapshot.map((p) => p.id) } : {}),
     }
-    // provisional assistant message
-    const assistant: Msg = { role: 'assistant', content: '', reasoning: '' }
-    patchMessages([...historyMsgs, assistant])
-    if (current.title === 'New chat' && draft.trim()) patchCurrent({ title: draft.trim().slice(0, 60) })
-    setDraft(''); setImages([]); setBusy(true)
+    const history = [...current.messages, userMsg]
+    const isFirstUser = current.messages.length === 0
+    setSessions((ss) =>
+      ss.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              title: isFirstUser && draftSnapshot.trim() ? draftSnapshot.trim().slice(0, 60) : s.title,
+              updatedAt: Date.now(),
+              messages: [...history, { role: 'assistant', content: '', reasoning: '' }],
+            }
+          : s,
+      ),
+    )
+    setDraft('')
+    setPending([])
+
+    const imageUrlById: Record<string, string> = {}
+    const allIds = new Set<string>(pendingSnapshot.map((p) => p.id))
+    for (const m of history) for (const id of m.imageIds ?? []) allIds.add(id)
+    await Promise.all(
+      [...allIds].map(async (id) => {
+        try {
+          const url = await getImage(id)
+          if (url) imageUrlById[id] = url
+        } catch {
+          // missing image: skipped in message parts
+        }
+      }),
+    )
+    const messages = buildChatMessages(
+      current,
+      {
+        content: draftSnapshot,
+        imageIds: pendingSnapshot.map((p) => p.id),
+        imageUrls: pendingSnapshot.map((p) => imageUrlById[p.id]).filter((u): u is string => Boolean(u)),
+      },
+      (id) => imageUrlById[id],
+    )
+
+    setBusy(true)
     const ctrl = new AbortController()
     abortRef.current = ctrl
-    const updateAssistant = (patch: Partial<Msg>) =>
-      setSessions((ss) => ss.map((s) => s.id === current.id ? { ...s, updatedAt: Date.now(), messages: s.messages.map((m, i) => (i === s.messages.length - 1 ? { ...m, ...patch } : m)) } : s))
+    let acc = emptyChatAcc()
     try {
-      const body: Record<string, unknown> = { messages: out, stream: true, ...samplerParams(values) }
-      if (modelName) body.model = modelName
+      const body: Record<string, unknown> = {
+        messages,
+        stream: true,
+        stream_options: { include_usage: true },
+        ...samplerParams(values),
+      }
       const res = await api('/v1/chat/completions', { method: 'POST', body, signal: ctrl.signal })
-      let content = '', reasoning = ''
       for await (const data of sseData(res)) {
         if (data === '[DONE]') break
         let chunk: ChatStreamChunk
-        try { chunk = JSON.parse(data) as ChatStreamChunk } catch { continue }
-        const ch = chunk.choices?.[0]
-        if (ch?.delta?.reasoning_content) reasoning += ch.delta.reasoning_content
-        if (ch?.delta?.reasoning) reasoning += ch.delta.reasoning
-        if (ch?.delta?.content) content += ch.delta.content
-        updateAssistant({ content, reasoning, finishReason: ch?.finish_reason ?? null, usage: chunk.usage ?? undefined })
+        try {
+          chunk = JSON.parse(data) as ChatStreamChunk
+        } catch {
+          continue
+        }
+        acc = reduceChatChunk(acc, chunk)
+        updateAssistant(sessionId, acc)
       }
     } catch (e) {
       if (ctrl.signal.aborted) {
-        updateAssistant({ finishReason: 'abort' })
+        acc = { ...acc, finishReason: 'abort' }
+        updateAssistant(sessionId, acc)
       } else {
-        setError(describeError(e))
-        updateAssistant({ finishReason: 'error' })
+        toast.error(describeError(e))
+        if (!acc.content && !acc.reasoning) {
+          setSessions((ss) =>
+            ss.map((s) =>
+              s.id === sessionId
+                ? { ...s, messages: s.messages.filter((_, i) => i !== s.messages.length - 1) }
+                : s,
+            ),
+          )
+          setDraft(draftSnapshot)
+          setPending(pendingSnapshot)
+        } else {
+          updateAssistant(sessionId, { ...acc, finishReason: acc.finishReason ?? 'error' })
+        }
       }
     } finally {
       setBusy(false)
@@ -143,80 +329,166 @@ export default function ChatPage() {
     }
   }
 
-  const switchPreset = async () => {
-    setError(null)
-    try {
-      await api('/v1/sampling/override/switch', { method: 'POST', body: { preset: preset || undefined } })
-    } catch (e) { setError(describeError(e)) }
-  }
-  const unloadPreset = async () => {
-    setError(null)
-    try { await api('/v1/sampling/override/unload', { method: 'POST', body: {} }); announceModelChange() } catch (e) { setError(describeError(e)) }
-  }
+  const deletingSession = deletingId ? sessions.find((s) => s.id === deletingId) : null
 
   return (
-    <div className="layout">
-      <aside className="sidebar">
-        <button className="primary" onClick={createChat}>New chat</button>
-        {sessions.map((s) => (
-          <div key={s.id} className="row">
-            <button className={`grow ${current?.id === s.id ? 'active' : ''}`} onClick={() => setCurrentId(s.id)}>{s.title || 'Untitled'}</button>
-            <button title="Rename" onClick={() => setRenaming(s.id)}>✎</button>
-            <button title="Delete" onClick={() => { setSessions((ss) => ss.filter((x) => x.id !== s.id)); if (currentId === s.id) setCurrentId('') }}>×</button>
-          </div>
-        ))}
-        {renaming && current && (
-          <label>Rename <input autoFocus value={current.title} onChange={(e) => patchCurrent({ title: e.target.value })} onBlur={() => setRenaming(null)} /></label>
-        )}
-      </aside>
-      <section className="maincol">
-        {!current && <p className="hint">Create a chat to start. Sessions are stored only in this browser.</p>}
-        {current && (
+    <div className="flex min-h-0 flex-1 items-start gap-4">
+      {showSessions ? (
+        <aside className="flex max-h-full w-64 shrink-0 flex-col gap-2 overflow-y-auto pr-1">
+          <Button onClick={createChat}>
+            <Plus /> New chat
+          </Button>
+          {sessions.map((s) => (
+            <div key={s.id} className="flex items-center gap-1">
+              {renamingId === s.id ? (
+                <Input
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => commitRename(s.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitRename(s.id)
+                  }}
+                />
+              ) : (
+                <>
+                  <Button
+                    variant={current?.id === s.id ? 'secondary' : 'ghost'}
+                    className="h-auto flex-1 justify-start py-2 text-left whitespace-normal"
+                    onClick={() => selectSession(s.id)}
+                  >
+                    {s.title || 'Untitled'}
+                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" aria-label={`Session actions for ${s.title}`}>
+                        <MoreHorizontal />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setRenamingId(s.id)
+                          setRenameDraft(s.title)
+                        }}
+                      >
+                        Rename
+                      </DropdownMenuItem>
+                      <DropdownMenuItem variant="destructive" onSelect={() => setDeletingId(s.id)}>
+                        Delete
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </>
+              )}
+            </div>
+          ))}
+        </aside>
+      ) : null}
+
+      <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3">
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="icon-sm" aria-label="Toggle sessions" onClick={toggleSessions}>
+            <PanelLeft />
+          </Button>
+          <div className="flex-1" />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!current}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <SlidersHorizontal data-icon="inline-start" />
+            Settings
+          </Button>
+        </div>
+        {!loaded ? null : !current ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyTitle>No chats yet</EmptyTitle>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button onClick={createChat}>New chat</Button>
+            </EmptyContent>
+          </Empty>
+        ) : (
           <>
-            <label>System prompt <input value={current.systemPrompt} onChange={(e) => patchCurrent({ systemPrompt: e.target.value })} placeholder="(optional)" /></label>
-            {!modelName && <div className="banner warn">No model loaded — <Link to="/status">load a model on the Status page</Link>.</div>}
-            {error && <div className="banner error">{error}</div>}
-            {current.messages.map((m, i) => (
-              <article key={i} className="msg">
-                <div className="role">{m.role}{m.finishReason ? ` · ${m.finishReason}` : ''}</div>
-                {m.imageDataUrls?.map((u, j) => <img key={j} src={u} alt="attachment" />)}
-                {m.reasoning && <details className="reasoning" open><summary>Reasoning</summary><pre>{m.reasoning}</pre></details>}
-                {markdown ? (
-                  <div className="md"><ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex, rehypeHighlight]}>{m.content}</ReactMarkdown></div>
-                ) : <pre>{m.content}</pre>}
-                {m.usage && <div className="hint">prompt {m.usage.prompt_tokens ?? '?'} · completion {m.usage.completion_tokens ?? '?'} · total {m.usage.total_tokens ?? '?'}</div>}
-              </article>
-            ))}
-            {imgError && <div className="error-text">{imgError}</div>}
-            <div className="composer" onPaste={(e) => { if (e.clipboardData.files.length) void addFiles(e.clipboardData.files) }}
-              onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); void addFiles(e.dataTransfer.files) }}>
-              <textarea value={draft} disabled={busy} placeholder="Message (Ctrl+Enter to send; paste/drop images here)"
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) void send() }} />
-              <div className="row">
-                <label style={{ flexDirection: 'row' }}>Attach <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple onChange={(e) => { if (e.target.files) void addFiles(e.target.files) }} /></label>
-                {busy ? <button onClick={() => abortRef.current?.abort()}>Stop</button> : <button className="primary" onClick={() => void send()} disabled={!draft.trim() && !images.length}>Send</button>}
-                <label style={{ flexDirection: 'row' }}><input type="checkbox" checked={markdown} onChange={(e) => { setMarkdown(e.target.checked); updateSettings({ markdown: e.target.checked }) }} /> Markdown</label>
-                <button onClick={() => void refreshModel()}>Refresh model</button>
-              </div>
-              {images.length > 0 && <div className="row">{images.map((u, j) => <span key={j}><img src={u} alt="" style={{ height: 48 }} /> <button className="mini" onClick={() => setImages(images.filter((_, x) => x !== j))}>×</button></span>)}</div>}
+            <div className="flex min-h-0 flex-1 flex-col">
+              <ChatThread messages={current.messages} markdown={markdown} busy={busy} />
             </div>
-            <SamplerPanel mode="chat" values={values} onChange={setValues} rawText={rawText} onRawText={(k, v) => setRawText((r) => ({ ...r, [k]: v }))} />
-            <div className="panel">
-              <h3>Sampler override preset</h3>
-              <div className="row">
-                <select value={preset} onChange={(e) => setPreset(e.target.value)} disabled={!isAdmin} title={isAdmin ? '' : ADMIN_HINT}>
-                  <option value="">— none —</option>
-                  {presets.map((p) => <option key={p} value={p}>{p}</option>)}
-                </select>
-                <button disabled={!isAdmin} title={isAdmin ? '' : ADMIN_HINT} onClick={() => void switchPreset()}>Switch</button>
-                <button disabled={!isAdmin} title={isAdmin ? '' : ADMIN_HINT} onClick={() => void unloadPreset()}>Unload</button>
-                {!isAdmin && <span className="hint">{ADMIN_HINT}</span>}
-              </div>
-            </div>
+            {!modelName ? (
+              <Alert>
+                <AlertTitle>No model loaded</AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center gap-2">
+                  <span>No model loaded — open Status to load one.</span>
+                  <Button variant="outline" size="sm" asChild>
+                    <Link to="/status?tab=models">Open Status</Link>
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            ) : null}
+            <ChatComposer
+              draft={draft}
+              onDraftChange={setDraft}
+              pending={pending}
+              onAddFiles={(files) => void addFiles(files)}
+              onRemovePending={removePending}
+              onSend={() => void send()}
+              onStop={() => abortRef.current?.abort()}
+              busy={busy}
+              markdown={markdown}
+              onMarkdownChange={(v) => {
+                setMarkdown(v)
+                updateSettings({ markdown: v })
+              }}
+              sendDisabled={!modelName}
+            />
           </>
         )}
       </section>
+
+      <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <SheetContent side="right" className="sm:max-w-md">
+          <SheetHeader>
+            <SheetTitle>Chat settings</SheetTitle>
+            <SheetDescription>System prompt, sampler and override presets for this chat.</SheetDescription>
+          </SheetHeader>
+          {current ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="chat-system-prompt">System prompt</FieldLabel>
+                  <Input
+                    id="chat-system-prompt"
+                    value={current.systemPrompt}
+                    onChange={(e) => patchCurrent({ systemPrompt: e.target.value })}
+                    placeholder="(optional)"
+                  />
+                </Field>
+              </FieldGroup>
+              <SamplerPanel mode="chat" values={values} onChange={setValues} overrides={overrides} />
+              <OverridePresetCard overrides={overrides} onOverridesChange={setOverrides} />
+            </div>
+          ) : null}
+        </SheetContent>
+      </Sheet>
+
+      <AlertDialog open={deletingId !== null} onOpenChange={(open) => !open && setDeletingId(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this chat?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete “{deletingSession?.title ?? 'Untitled'}”? This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={confirmDelete}>
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

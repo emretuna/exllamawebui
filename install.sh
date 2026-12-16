@@ -771,6 +771,19 @@ if [ "$LAUNCH_ONLY" -eq 0 ]; then
   HEAD_SHA="$(git -C "$BACKEND_DIR" rev-parse HEAD)"
   [ "$HEAD_SHA" = "$PINNED_COMMIT" ] || die "Backend HEAD $HEAD_SHA != pinned $PINNED_COMMIT"
   log "TabbyAPI checked out at pinned commit"
+
+  # ---- Dashboard-required TabbyAPI endpoints (api-key generation, network access) ----
+  PATCH_FILE="$SCRIPT_DIR/patches/tabbyapi-dashboard-endpoints.patch"
+  if [ -f "$PATCH_FILE" ]; then
+    if git -C "$BACKEND_DIR" apply --check "$PATCH_FILE" 2>/dev/null; then
+      git -C "$BACKEND_DIR" apply "$PATCH_FILE" || die "Applying $PATCH_FILE to TabbyAPI failed"
+      log "Applied dashboard endpoints patch to TabbyAPI"
+    elif git -C "$BACKEND_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
+      log "TabbyAPI dashboard endpoints patch already applied"
+    else
+      die "TabbyAPI dashboard endpoints patch does not apply cleanly (upstream drift?). Reconcile $PATCH_FILE against pinned TabbyAPI $PINNED_COMMIT."
+    fi
+  fi
 fi
 
 # ---- Render backend files (install and --launch-only) ----

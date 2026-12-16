@@ -1,0 +1,225 @@
+diff --git a/common/auth.py b/common/auth.py
+index 2f05075..83a6a73 100644
+--- a/common/auth.py
++++ b/common/auth.py
+@@ -7,6 +7,7 @@ import asyncio
+ import io
+ import os
+ import secrets
++import tempfile
+ from typing import List, Optional, Union
+ 
+ import aiofiles
+@@ -125,6 +126,50 @@ def _format_api_keys(auth_keys: AuthKeys) -> str:
+     return ", ".join(auth_keys.api_key)
+ 
+ 
++def _append_api_key_to_file(new_key: str) -> None:
++    """Append a key to api_tokens.yml, preserving comments/formatting.
++
++    Writes via a temporary file + rename so the watcher never sees a partial
++    write. Blocking IO — call via asyncio.to_thread.
++    """
++    yaml = YAML()
++
++    with open(AUTH_FILE, "r", encoding="utf8") as auth_file:
++        auth_keys = yaml.load(auth_file)
++
++    api_key = auth_keys.get("api_key")
++    if api_key is None:
++        auth_keys["api_key"] = [new_key]
++    elif isinstance(api_key, str):
++        auth_keys["api_key"] = [api_key, new_key]
++    else:
++        api_key.append(new_key)
++
++    fd, temp_path = tempfile.mkstemp(dir=".", prefix=".api_tokens_", suffix=".yml")
++    try:
++        with os.fdopen(fd, "w", encoding="utf8") as temp_file:
++            yaml.dump(auth_keys, temp_file)
++        os.replace(temp_path, AUTH_FILE)
++    except BaseException:
++        os.unlink(temp_path)
++        raise
++
++
++async def add_api_key() -> str:
++    """Generate a new API key, persist it to api_tokens.yml, and make it
++    valid immediately. Returns the new key (it is not stored anywhere else).
++    """
++    global AUTH_KEYS
++
++    new_key = secrets.token_hex(16)
++    async with _reload_lock:
++        await asyncio.to_thread(_append_api_key_to_file, new_key)
++        AUTH_KEYS = await _read_auth_file()
++
++    xlogger.info(f"Generated a new API key in {AUTH_FILE}.")
++    return new_key
++
++
+ async def load_auth_keys(disable_from_config: bool):
+     """Load the authentication keys from api_tokens.yml. If the file does not
+     exist, generate new keys and save them to api_tokens.yml."""
+diff --git a/endpoints/core/router.py b/endpoints/core/router.py
+index 5127e3e..bf3261d 100644
+--- a/endpoints/core/router.py
++++ b/endpoints/core/router.py
+@@ -1,16 +1,20 @@
+ import asyncio
+ import os
+ import pathlib
++import re
++import subprocess
++import tempfile
+ from typing import Optional
+ from common.multimodal import MultimodalEmbeddingWrapper
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response
+ from fastapi.responses import JSONResponse
+ from ruamel.yaml import YAML
+ from ruamel.yaml.error import YAMLError
++from pydantic import BaseModel
+ from sse_starlette import EventSourceResponse
+ 
+ from common import model, sampling
+-from common.auth import check_admin_key, check_api_key, get_key_permission
++from common.auth import add_api_key, check_admin_key, check_api_key, get_key_permission
+ from common.downloader import hf_repo_download
+ from common.model import check_embeddings_container, check_model_container
+ from common.networking import (
+@@ -715,6 +719,135 @@ async def key_permission(request: Request) -> AuthPermissionResponse:
+         raise HTTPException(400, error_message) from exc
+ 
+ 
++@router.post("/v1/auth/api-keys", dependencies=[Depends(check_admin_key)])
++async def create_api_key() -> dict:
++    """
++    Generate a new API key (admin only). The key is appended to
++    api_tokens.yml, is valid immediately, and is returned once here.
++    """
++
++    return {"api_key": await add_api_key()}
++
++
++def _tailscale_ipv4() -> Optional[str]:
++    """This machine's Tailscale IPv4, or None when Tailscale is unavailable."""
++    try:
++        result = subprocess.run(
++            ["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=3
++        )
++    except (OSError, subprocess.TimeoutExpired):
++        return None
++
++    lines = result.stdout.strip().splitlines()
++    ip = lines[0].strip() if lines else None
++    if result.returncode == 0 and ip and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
++        return ip
++    return None
++
++
++def _dashboard_port() -> int:
++    """WebUI port from the suite config.toml ([webui] port), default 5173."""
++    try:
++        text = pathlib.Path("../config.toml").read_text(encoding="utf8")
++    except OSError:
++        return 5173
++    match = re.search(r"(?ms)^\[webui\].*?^\s*port\s*=\s*(\d+)", text)
++    return int(match.group(1)) if match else 5173
++
++
++def _set_network_host(host: str) -> None:
++    """Persist network.host to config.yml (and the suite config.toml when
++    present, so start.sh/install.sh does not overwrite it). When exposing
++    externally, also allow the dashboard origin on the Tailscale IP.
++    Blocking IO — call via asyncio.to_thread.
++    """
++    yaml = YAML()
++
++    with open("config.yml", "r", encoding="utf8") as config_file:
++        data = yaml.load(config_file)
++
++    network = data.get("network")
++    if network is None:
++        raise HTTPException(500, "config.yml has no network section")
++
++    network["host"] = host
++
++    if host == "0.0.0.0":
++        origins = network.get("allowed_origins")
++        if origins is None:
++            origins = []
++            network["allowed_origins"] = origins
++        elif isinstance(origins, str):
++            origins = [origins]
++            network["allowed_origins"] = origins
++
++        dashboard_port = _dashboard_port()
++        tailscale_ip = _tailscale_ipv4()
++        wanted = ["http://localhost:%d" % dashboard_port, "http://127.0.0.1:%d" % dashboard_port]
++        if tailscale_ip:
++            wanted.append("http://%s:%d" % (tailscale_ip, dashboard_port))
++        for origin in wanted:
++            if origin not in origins:
++                origins.append(origin)
++
++    fd, temp_path = tempfile.mkstemp(dir=".", prefix=".config_", suffix=".yml")
++    try:
++        with os.fdopen(fd, "w", encoding="utf8") as temp_file:
++            yaml.dump(data, temp_file)
++        os.replace(temp_path, "config.yml")
++    except BaseException:
++        os.unlink(temp_path)
++        raise
++
++    suite_toml = pathlib.Path("../config.toml")
++    if suite_toml.exists():
++        text = suite_toml.read_text(encoding="utf8")
++        updated, count = re.subn(
++            r'(?m)^(\s*host\s*=\s*)"[^"]*"', rf'\1"{host}"', text, count=1
++        )
++        if count:
++            suite_toml.write_text(updated, encoding="utf8")
++
++
++class NetworkAccessRequest(BaseModel):
++    host: str
++
++
++@router.get("/v1/network/access", dependencies=[Depends(check_admin_key)])
++async def network_access() -> dict:
++    """Current bind host/port and this machine's Tailscale IPv4 (admin only)."""
++
++    return {
++        "host": config.network.host,
++        "port": config.network.port,
++        "allowed_origins": config.network.allowed_origins or [],
++        "tailscale_ip": await asyncio.to_thread(_tailscale_ipv4),
++    }
++
++
++@router.post("/v1/network/access", dependencies=[Depends(check_admin_key)])
++async def set_network_access(data: NetworkAccessRequest) -> dict:
++    """
++    Set the bind host (admin only): 127.0.0.1 for local-only, or 0.0.0.0 to
++    expose on all adapters (LAN/Tailscale). Persisted to config.yml (and the
++    suite config.toml when present); takes effect after a server restart.
++    """
++
++    host = data.host.strip()
++    if host not in ("127.0.0.1", "0.0.0.0", "localhost") and not re.fullmatch(
++        r"\d{1,3}(\.\d{1,3}){3}", host
++    ):
++        raise HTTPException(400, f"Invalid host: {data.host!r}")
++
++    await asyncio.to_thread(_set_network_host, host)
++
++    return {
++        "host": host,
++        "requires_restart": True,
++        "tailscale_ip": await asyncio.to_thread(_tailscale_ipv4),
++    }
++
++
+ @router.get("/v1/templates", dependencies=[Depends(check_api_key)])
+ @router.get("/v1/template/list", dependencies=[Depends(check_api_key)])
+ async def list_templates(request: Request) -> TemplateList:

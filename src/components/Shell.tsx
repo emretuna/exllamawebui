@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, Outlet } from 'react-router-dom'
 import { toast } from 'sonner'
-import { Check, Copy, Eye, EyeOff, Info, LogOut, Monitor, Moon, Sun } from 'lucide-react'
+import { Check, Copy, Download, Eye, EyeOff, Info, LogOut, Monitor, Moon, Sun } from 'lucide-react'
 import { apiJson, describeError, isUnauthorized } from '@/api/client'
 import type { AuthPermissionResponse, HealthCheckResponse, ModelCard } from '@/api/types'
 import {
@@ -23,7 +23,14 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui
 import { Input } from '@/components/ui/input'
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group'
 import { Switch } from '@/components/ui/switch'
-import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar'
+import {
+  SidebarInset, SidebarProvider, SidebarTrigger,
+} from '@/components/ui/sidebar'
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
+}
 import { Separator } from '@/components/ui/separator'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -43,6 +50,21 @@ export default function Shell() {
   const [draftBase, setDraftBase] = useState(settings.baseUrl)
   const [draftKey, setDraftKey] = useState(settings.apiKey)
   const [showKey, setShowKey] = useState(false)
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
+
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault()
+      setInstallPrompt(e as BeforeInstallPromptEvent)
+    }
+    const onInstalled = () => setInstallPrompt(null)
+    window.addEventListener('beforeinstallprompt', onPrompt)
+    window.addEventListener('appinstalled', onInstalled)
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onPrompt)
+      window.removeEventListener('appinstalled', onInstalled)
+    }
+  }, [])
   const [exposeRemote, setExposeRemote] = useState<boolean | null>(null)
   const [accessPort, setAccessPort] = useState(5000)
   const [accessBusy, setAccessBusy] = useState(false)
@@ -167,6 +189,21 @@ export default function Shell() {
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+            {installPrompt ? (
+              <Button
+                variant="outline"
+                size="lg"
+                className="h-10 px-4 text-base"
+                onClick={async () => {
+                  await installPrompt.prompt()
+                  const choice = await installPrompt.userChoice
+                  if (choice.outcome === 'accepted') setInstallPrompt(null)
+                }}
+              >
+                <Download data-icon="inline-start" />
+                Install app
+              </Button>
+            ) : null}
             <Button variant="outline" size="lg" className="h-10 px-4 text-base" onClick={openConn}>
               Connection
             </Button>

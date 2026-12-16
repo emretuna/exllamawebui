@@ -154,6 +154,10 @@ Opening the app shows a sign-in screen before any dashboard content. A TabbyAPI 
 
 Full operation-by-operation mapping (including pre-decided alias/stub skips): [`docs/coverage.md`](docs/coverage.md).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, required checks (`build`/`test`/`lint`), UI conventions, and the pinned-backend/patch workflow.
+
 ## Coexistence with the built-in UI
 
 `network.web_ui: true` in TabbyAPI keeps the built-in `/ui/` client working. Both share `tabby-ui.settings`; chat sessions/notebook text in this WebUI are browser-local under `exllamawebui.*` keys and don't touch built-in storage.

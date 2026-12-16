@@ -1476,12 +1476,12 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
               </EmptyHeader>
             </Empty>
           ) : visibleResults.length > 0 ? (
-            <Table>
+            <Table className="table-fixed">
               <TableHeader>
                 <TableRow>
                   <TableHead>Model</TableHead>
-                  <TableHead>Size</TableHead>
-                  <TableHead>Actions</TableHead>
+                  <TableHead className="w-28">Size</TableHead>
+                  <TableHead className="w-40">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1504,21 +1504,21 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                   ].join(' · ')
                   return (
                     <TableRow key={m.id}>
-                      <TableCell>
+                      <TableCell className="whitespace-normal">
                         <div className="flex flex-wrap items-center gap-2">
-                          <a href={'https://huggingface.co/' + m.id} target="_blank" rel="noreferrer" className="font-bold hover:underline">
+                          <a href={'https://huggingface.co/' + m.id} target="_blank" rel="noreferrer" className="min-w-0 font-bold break-all hover:underline">
                             {m.id}
                           </a>
                           {m.pipeline_tag ? <Badge variant="secondary">{m.pipeline_tag}</Badge> : null}
                           {fit === 'fits' ? <Badge>Fits your GPU</Badge> : null}
                           {fit === 'offload' ? <Badge variant="secondary">CPU offload</Badge> : null}
                         </div>
-                        <p className="min-h-4 text-xs text-muted-foreground">{meta}</p>
+                        <p className="min-h-4 text-xs break-all text-muted-foreground">{meta}</p>
                       </TableCell>
                       <TableCell className="w-28 tabular-nums">
                         {modelSize === undefined ? '…' : modelSize === null ? '—' : formatBytes(modelSize)}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="w-40">
                         {hfBusy === m.id ? (
                           <Button size="sm" disabled>
                             <Spinner /> Downloading…

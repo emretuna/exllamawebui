@@ -528,6 +528,9 @@ fi
 if [ "$METHOD" != docker-all ] && [ -d "$SCRIPT_DIR/dist" ]; then
   cp "$SUITE_DIR/.webui/runtime-config.js" "$SCRIPT_DIR/dist/runtime-config.js" 2>/dev/null || true
 fi
+# Vite copies public/ into dist/ on every build, which would clobber the specs
+# above with the placeholder — persist them into public/ as the source copy.
+cp "$SUITE_DIR/.webui/runtime-config.js" "$SCRIPT_DIR/public/runtime-config.js" 2>/dev/null || true
 
 # ---- Prerequisite provisioning ----
 node_major() { node --version 2>/dev/null | sed -n 's/^v\([0-9]*\).*/\1/p'; }

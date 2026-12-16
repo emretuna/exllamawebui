@@ -210,8 +210,41 @@ interface NavigatorGpuLike {
   requestAdapter?: () => Promise<GpuAdapterLike | null>
 }
 
-/** Best-effort GPU name via WebGPU (Chrome/Edge); null when WebGPU is unavailable. */
+function cleanRendererName(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  // ANGLE (NVIDIA, NVIDIA GeForce RTX 5080 (0x00002C02) Direct3D11 vs_5_0 ps_5_0, D3D11)
+  const angle = trimmed.match(/^ANGLE\s*\((?:[^,]+,\s*)?(.+)\)\s*$/)
+  const deviceSegment = angle ? (angle[1].split(',')[0] ?? '') : trimmed
+  const cleaned = deviceSegment
+    .replace(/\s*\(0x[0-9a-fA-F]+\)\s*.*$/, '')
+    .replace(/\s*\/.*$/, '')
+    .trim()
+  return cleaned.length > 0 ? cleaned : null
+}
+
+function detectGpuNameWebGl(): string | null {
+  try {
+    const canvas = document.createElement('canvas')
+    const gl = (canvas.getContext('webgl2') ?? canvas.getContext('webgl')) as WebGLRenderingContext | null
+    if (!gl) return null
+    const ext = gl.getExtension('WEBGL_debug_renderer_info')
+    const raw = String(
+      ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+    )
+    return cleanRendererName(raw)
+  } catch {
+    return null
+  }
+}
+
+/** Best-effort GPU marketing name; null when no usable name can be detected. */
 export async function detectGpuName(): Promise<string | null> {
+  const fromWebGl = detectGpuNameWebGl()
+  if (fromWebGl) return fromWebGl
+
+  // Fall back to WebGPU (Chrome/Edge). Only trust a real device/description
+  // string — vendor + architecture alone yields junk like "nvidia blackwell".
   // Feature-detected capability sniffing: WebGPU types aren't in this TS lib.
   const nav = navigator as unknown as { gpu?: NavigatorGpuLike }
   const gpu = nav.gpu
@@ -220,9 +253,7 @@ export async function detectGpuName(): Promise<string | null> {
     const adapter = await gpu.requestAdapter()
     const info = adapter?.info
     if (!info) return null
-    const name =
-      info.description?.trim() ||
-      [info.vendor, info.device, info.architecture].filter((x): x is string => !!x && x.length > 0).join(' ').trim()
+    const name = info.description?.trim() || info.device?.trim() || ''
     return name.length > 0 ? name : null
   } catch {
     return null

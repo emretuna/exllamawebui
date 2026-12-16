@@ -2,6 +2,12 @@
 
 A React frontend for a local [TabbyAPI](https://github.com/theroyallab/tabbyAPI) server (ExLlamaV3, OpenAI-compatible). It covers chat, notebook, and status, plus admin panels for adapters, templates, tokens, embeddings, decisions, metrics, and Kobold. The built-in TabbyAPI UI at `/ui/` keeps working alongside this app.
 
+## Screenshots
+
+| Live status: completed jobs, token counters, throughput, and KV-cache stats | Add from Hugging Face: search EXL3 models and download them to the server's model folder |
+|---|---|
+| ![Live status tab](assets/Screenshot_1.jpeg) | ![Hugging Face model browser](assets/Screenshot_2.jpeg) |
+
 ## Install (one-liner)
 
 ```bash

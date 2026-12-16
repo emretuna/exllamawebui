@@ -1,1 +1,1 @@
-window.__EXLLAMA_RUNTIME__ = {};
+window.__EXLLAMA_RUNTIME__ = { apiBaseUrl: "http://127.0.0.1:5000", specs: {"gpuName": "NVIDIA GeForce RTX 5080", "vramBytes": 17094934528, "cpuName": "AMD Ryzen 7 9800X3D 8-Core Processor", "ramBytes": 66206679040, "cores": 16} };

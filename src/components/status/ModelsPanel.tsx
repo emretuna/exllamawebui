@@ -4,13 +4,12 @@ import { toast } from 'sonner'
 import { Copy, Cpu, Gpu, MemoryStick, Monitor, Power, Star, type LucideIcon, X } from 'lucide-react'
 import { ApiError, api, apiJson, describeError, sseData } from '@/api/client'
 import type {
-  DownloadResponse, LoadOptionField, LoadOptionsSchemaResponse, ModelCard, ModelList, ModelLoadConfigResponse, ModelPropsResponse, StatusResponse,
+  DownloadCancelResponse, DownloadResponse, LoadOptionField, LoadOptionsSchemaResponse, ModelCard, ModelList, ModelLoadConfigResponse, ModelPropsResponse, ModelStartupResponse, StatusResponse,
 } from '@/api/types'
 import { useAdminGate, useApp } from '@/appContext'
 import JsonView from '@/components/JsonView'
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -22,18 +21,23 @@ import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Field, FieldDescription, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { boolDefaultValue, numericText, scalarText } from '@/lib/defaultText'
 import {
-  formatBytes, formatCount, HF_TOKEN_KEY, hfSearch, hfTree, hfWhoAmI, isInstalled, paginate, repoSize,
+  EXL3_COLLECTION, EXL3_COLLECTION_URL, filterCollectionModels, formatBytes, formatCount, HF_TOKEN_KEY, hfCollectionModels, hfModelConfig, hfRefs, hfSearch, hfTree, hfWhoAmI, isInstalled, modelPrecisions, paginate, repoSize, sortQuantBranches, withoutExl3,
 } from '@/lib/hf'
-import type { HfModel, HfSort } from '@/lib/hf'
+import type { ArchitectureInfo } from '@/lib/specs'
+import type { HfModel, HfPrecision, HfSort } from '@/lib/hf'
 import { buildLoadBody, effectiveLoadOptions, humanizeFieldLabel, isIncompleteModelError, parseLoadEvent, validateContextSizes } from '@/lib/loadOptions'
-import { detectGpuName, fitForModelBytes, formatGiB, GIB, knownVramGbForGpu, kvBytesPerToken, machineSpecsFromRuntime, memoryBudget, sortRecommended, WEIGHT_OVERHEAD } from '@/lib/specs'
+import { architectureFromConfig, contextFitForBytes, detectGpuName, fitDetailsForBytes, fitForModelBytes, formatGiB, GIB, knownVramGbForGpu, kvBytesPerToken, machineSpecsFromRuntime, memoryBudget, sortRecommended, WEIGHT_OVERHEAD } from '@/lib/specs'
+import { loadStarred, saveStarred, startupStarred } from '@/lib/starred'
+import { syncStartupModel } from '@/lib/startup'
 import { announceModelChange, RUNTIME_SPECS } from '@/settings'
 
 const MACHINE_SPECS = machineSpecsFromRuntime(RUNTIME_SPECS)
@@ -60,14 +64,20 @@ function saveIdList(key: string, ids: string[]) {
 function matchesFolder(entry: string, folder: string): boolean {
   return entry === folder || entry.endsWith('/' + folder)
 }
-const STAR_KEY = 'exllamawebui.status.starred.v1'
-const LEGACY_STAR_KEY = 'exllamawebui.status.starred'
 // Active download survives SPA navigation (ModelsPanel unmounts on route change):
 // module-level store read via useSyncExternalStore in HfBrowser.
 let activeDownloadRepoId: string | null = null
+let downloadCancelling = false
+let downloadCancelRequested = false
 const downloadListeners = new Set<() => void>()
 function setActiveDownload(repoId: string | null) {
   activeDownloadRepoId = repoId
+  downloadCancelling = false
+  downloadCancelRequested = false
+  for (const l of downloadListeners) l()
+}
+function setDownloadCancelling(cancelling: boolean) {
+  downloadCancelling = cancelling
   for (const l of downloadListeners) l()
 }
 function subscribeActiveDownload(cb: () => void): () => void {
@@ -78,6 +88,9 @@ function subscribeActiveDownload(cb: () => void): () => void {
 }
 function getActiveDownloadSnapshot(): string | null {
   return activeDownloadRepoId
+}
+function getDownloadCancellingSnapshot(): boolean {
+  return downloadCancelling
 }
 const PAGE_SIZE = 20
 const MAX_RECOMMENDED_CHUNKS = 4
@@ -126,15 +139,6 @@ const GROUP_META: Record<string, { title: string; blurb: string }> = {
   },
 }
 
-function loadStarred(): string[] {
-  try {
-    const p: unknown = JSON.parse(localStorage.getItem(STAR_KEY) ?? localStorage.getItem(LEGACY_STAR_KEY) ?? '[]')
-    return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : []
-  } catch {
-    return []
-  }
-}
-
 function flatKey(section: string, name: string): string {
   return section === 'draft_model' ? `draft_model.${name}` : name
 }
@@ -160,22 +164,32 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
     loadIdList(COMPLETED_DOWNLOADS_KEY, LEGACY_COMPLETED_DOWNLOADS_KEY),
   )
   const recordAttempted = (id: string) => {
-    if (attemptedDownloads.includes(id)) return
-    const next = [...attemptedDownloads, id]
-    setAttemptedDownloads(next)
+    const attempted = loadIdList(ATTEMPTED_DOWNLOADS_KEY)
+    if (attempted.includes(id)) return
+    const next = [...attempted, id]
     saveIdList(ATTEMPTED_DOWNLOADS_KEY, next)
+    setAttemptedDownloads(next)
   }
   const recordCompleted = (id: string) => {
-    if (!completedDownloads.includes(id)) {
-      const next = [...completedDownloads, id]
-      setCompletedDownloads(next)
+    const completed = loadIdList(COMPLETED_DOWNLOADS_KEY, LEGACY_COMPLETED_DOWNLOADS_KEY)
+    if (!completed.includes(id)) {
+      const next = [...completed, id]
       saveIdList(COMPLETED_DOWNLOADS_KEY, next)
+      setCompletedDownloads(next)
     }
-    if (attemptedDownloads.includes(id)) {
-      const next = attemptedDownloads.filter((x) => x !== id)
-      setAttemptedDownloads(next)
+    const attempted = loadIdList(ATTEMPTED_DOWNLOADS_KEY)
+    if (attempted.includes(id)) {
+      const next = attempted.filter((x) => x !== id)
       saveIdList(ATTEMPTED_DOWNLOADS_KEY, next)
+      setAttemptedDownloads(next)
     }
+  }
+  const recordCancelled = (id: string) => {
+    const attempted = loadIdList(ATTEMPTED_DOWNLOADS_KEY)
+    if (!attempted.includes(id)) return
+    const next = attempted.filter((x) => x !== id)
+    saveIdList(ATTEMPTED_DOWNLOADS_KEY, next)
+    setAttemptedDownloads(next)
   }
   const [drafts, setDrafts] = useState<string[]>([])
   const [filter, setFilter] = useState('')
@@ -183,6 +197,7 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
   const [openGroups, setOpenGroups] = useState<string[]>([])
   const [selected, setSelected] = useState('')
   const [starred, setStarred] = useState<string[]>(loadStarred)
+  const [startupModel, setStartupModel] = useState<string | null>(null)
   const [current, setCurrent] = useState<ModelCard | null>(null)
   const [propsRes, setPropsRes] = useState<ModelPropsResponse | null>(null)
   const [schema, setSchema] = useState<LoadOptionsSchemaResponse | null>(null)
@@ -217,10 +232,23 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
     } catch (e) {
       setConfigError(describeError(e))
     }
+    let loadedId: string | undefined
     try {
-      setCurrent(await apiJson<ModelCard>('/v1/model'))
+      const loaded = await apiJson<ModelCard>('/v1/model')
+      loadedId = loaded.id
+      setCurrent(loaded)
     } catch {
       setCurrent(null)
+    }
+    // A model that is loaded is complete, so any remembered failed attempt is
+    // stale browser state (e.g. the download finished after the tab closed).
+    if (loadedId) {
+      const attempted = loadIdList(ATTEMPTED_DOWNLOADS_KEY)
+      const next = attempted.filter((a) => !matchesFolder(a, loadedId))
+      if (next.length !== attempted.length) {
+        saveIdList(ATTEMPTED_DOWNLOADS_KEY, next)
+        setAttemptedDownloads(next)
+      }
     }
     try {
       setPropsRes(await apiJson<ModelPropsResponse>('/props'))
@@ -237,6 +265,9 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
       .then(setSchema)
       .catch((e) => setConfigError(describeError(e)))
       .finally(() => setSchemaLoading(false))
+    void syncStartupModel()
+      .then(setStartupModel)
+      .catch(() => {})
   }, [isAdmin, fetchLists])
 
   const selectModel = useCallback(
@@ -375,13 +406,13 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
     }
   }
 
-  const doUnload = async () => {
+  const doUnload = async (clearCache = false) => {
     cancelScheduledReload()
     setUnloadOpen(false)
     try {
-      await api('/v1/model/unload', { method: 'POST', body: {} })
+      await api(`/v1/model/unload${clearCache ? '?clear_cache=true' : ''}`, { method: 'POST', body: {} })
       announceModelChange()
-      toast.success('Model unloaded')
+      toast.success(clearCache ? 'Model unloaded and cache cleared' : 'Model unloaded')
       await fetchLists()
       await refreshModel()
     } catch (e) {
@@ -390,11 +421,6 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
       toast.error(msg)
       scheduleReloadAfterError()
     }
-  }
-
-  const requestUnload = () => {
-    if ((status?.jobs.length ?? 0) > 0) setUnloadOpen(true)
-    else void doUnload()
   }
 
   const doSave = async () => {
@@ -437,13 +463,18 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
     }
   }
 
-  const toggleStar = (name: string) => {
+  const toggleStar = async (name: string) => {
     const next = starred.includes(name) ? starred.filter((s) => s !== name) : [...starred, name]
     setStarred(next)
+    saveStarred(next)
     try {
-      localStorage.setItem(STAR_KEY, JSON.stringify(next))
-    } catch {
-      // storage unavailable
+      const r = await apiJson<ModelStartupResponse>('/v1/model/startup', {
+        method: 'POST',
+        body: { model_name: startupStarred(next) },
+      })
+      setStartupModel(r.model_name)
+    } catch (e) {
+      toast.error(`Could not update startup model: ${describeError(e)}`)
     }
   }
 
@@ -507,7 +538,9 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
     }
   }
 
-  const effectiveInvalidIds = attemptedDownloads.filter((a) => !completedDownloads.includes(a))
+  const effectiveInvalidIds = attemptedDownloads.filter(
+    (a) => !completedDownloads.includes(a) && !(current && matchesFolder(a, current.id)),
+  )
   const filtered = models.filter((m) => m.toLowerCase().includes(filter.toLowerCase()))
   const sorted = [...filtered].sort((a, b) => Number(starred.includes(b)) - Number(starred.includes(a)))
   const hasFieldErrors = Object.keys(fieldErrors).length > 0
@@ -634,7 +667,7 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle>Current model</CardTitle>
-          <Button type="button" variant="destructive" size="sm" {...gate} disabled={gate.disabled || !current} onClick={requestUnload}>
+          <Button type="button" variant="destructive" size="sm" {...gate} disabled={gate.disabled || !current} onClick={() => setUnloadOpen(true)}>
             <Power data-icon="inline-start" />
             Unload model
           </Button>
@@ -695,7 +728,7 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
               : null}
             {sorted.map((m) => (
               <div key={m} className="flex items-center gap-1">
-                <Button variant="ghost" size="icon-sm" aria-label={`Star ${m}`} onClick={() => toggleStar(m)}>
+                <Button variant="ghost" size="icon-sm" aria-label={`Star ${m}`} onClick={() => void toggleStar(m)}>
                   <Star aria-hidden="true" className={starred.includes(m) ? 'fill-current' : undefined} />
                 </Button>
                 <Button
@@ -709,6 +742,7 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
                   {m}
                 </Button>
                 {current?.id === m ? <Badge>loaded</Badge> : null}
+                {startupModel === m ? <Badge variant="outline">loads on start</Badge> : null}
                 {effectiveInvalidIds.some((e) => matchesFolder(e, m)) ? (
                   <Badge className="bg-orange-500 text-white">Incomplete</Badge>
                 ) : null}
@@ -986,22 +1020,28 @@ export default function ModelsPanel({ status }: { status: StatusResponse | null 
           recordCompleted(id)
           void fetchLists()
         }}
+        onDownloadCancelled={recordCancelled}
       />
 
-      <AlertDialog open={unloadOpen} onOpenChange={setUnloadOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Unload the model?</AlertDialogTitle>
-            <AlertDialogDescription>Unloading the model ends the requests in progress. Unload anyway?</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void doUnload()}>
-              Unload anyway
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <Dialog open={unloadOpen} onOpenChange={setUnloadOpen}>
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Unload the model?</DialogTitle>
+            <DialogDescription>
+              {(status?.jobs.length ?? 0) > 0 ? 'Unloading the model ends the requests in progress. ' : ''}
+              Removing the cache also releases allocator memory and trims the server process; keeping it makes the next load faster.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => void doUnload(false)}>
+              Unload model
+            </Button>
+            <Button variant="destructive" onClick={() => void doUnload(true)}>
+              Unload model &amp; remove cache
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
@@ -1031,7 +1071,12 @@ function storedHfToken(): string {
   }
 }
 
-const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, onDownloadStart, onDownloaded }: { installedIds: string[]; invalidIds: string[]; isAdmin: boolean; onDownloadStart: (repoId: string) => void; onDownloaded: (repoId: string) => void }) {
+interface BranchChoice {
+  name: string
+  size: number | null | undefined
+}
+
+const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, onDownloadStart, onDownloaded, onDownloadCancelled }: { installedIds: string[]; invalidIds: string[]; isAdmin: boolean; onDownloadStart: (repoId: string) => void; onDownloaded: (repoId: string) => void; onDownloadCancelled: (repoId: string) => void }) {
   const [tokenInput, setTokenInput] = useState(storedHfToken)
   const [hfToken, setHfToken] = useState(storedHfToken)
   const [tokenError, setTokenError] = useState<string | null>(null)
@@ -1044,6 +1089,11 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
     initialSortParam === 'downloads' || initialSortParam === 'likes' || initialSortParam === 'createdAt' || initialSortParam === 'lastModified'
       ? initialSortParam
       : 'recommended',
+  )
+  const [collectionOnly, setCollectionOnly] = useState(() => searchParams.get('collection') === '1')
+  const initialPrecision = searchParams.get('precision')
+  const [precision, setPrecision] = useState<HfPrecision>(
+    initialPrecision === 'exl3' || initialPrecision === 'fp16' || initialPrecision === 'bf16' ? initialPrecision : 'all',
   )
   const [nonce, setNonce] = useState(0)
   const [results, setResults] = useState<HfModel[]>([])
@@ -1059,12 +1109,21 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
   const [slowBusy, setSlowBusy] = useState(false)
   const [sizes, setSizes] = useState<Record<string, number | null>>({})
   const hfBusy = useSyncExternalStore(subscribeActiveDownload, getActiveDownloadSnapshot)
+  const cancelling = useSyncExternalStore(subscribeActiveDownload, getDownloadCancellingSnapshot)
   const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [branches, setBranches] = useState<BranchChoice[] | null>(null)
+  const [branchesLoading, setBranchesLoading] = useState(false)
+  const [branchesError, setBranchesError] = useState<string | null>(null)
+  const [selectedBranch, setSelectedBranch] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const [detectedGpu, setDetectedGpu] = useState<string | null>(null)
   const searchSeq = useRef(0)
+  const hfSkipRef = useRef(0)
   const sizesRef = useRef<Record<string, number | null>>({})
   const sizesInFlight = useRef(new Set<string>())
+  const branchSizesRef = useRef(new Map<string, number | null>())
+  const archCacheRef = useRef(new Map<string, ArchitectureInfo>())
+  const [arch, setArch] = useState<ArchitectureInfo | null>(null)
 
   useEffect(() => {
     const stored = storedHfToken()
@@ -1103,13 +1162,17 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
         else next.delete('q')
         if (sort !== 'recommended') next.set('sort', sort)
         else next.delete('sort')
+        if (collectionOnly) next.set('collection', '1')
+        else next.delete('collection')
+        if (precision !== 'all') next.set('precision', precision)
+        else next.delete('precision')
         if (uiPage > 1) next.set('page', String(uiPage))
         else next.delete('page')
         return next
       },
       { replace: true },
     )
-  }, [debouncedQuery, sort, uiPage, setSearchParams])
+  }, [debouncedQuery, sort, collectionOnly, precision, uiPage, setSearchParams])
 
   useEffect(() => {
     let alive = true
@@ -1157,16 +1220,18 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
       ? [{ icon: MemoryStick, label: 'Memory', value: `${formatGiB(MACHINE_SPECS.ramBytes)} GB RAM`, sub: null }]
       : []),
   ]
-  const pendingSizes = results.some((m) => sizes[m.id] === undefined)
-  const recommendedNow = sortRecommended(results, sizes, effectiveBudget)
+  // Collection models keep weights on sub-branches, so main has no usable size.
+  const pendingSizes = !collectionOnly && results.some((m) => sizes[m.id] === undefined)
+  const recommendedNow = collectionOnly ? results : sortRecommended(results, sizes, effectiveBudget)
   const lastRecommendedRef = useRef<HfModel[]>([])
   useEffect(() => {
-    if (sort === 'recommended' && !pendingSizes) lastRecommendedRef.current = recommendedNow
-  }, [sort, pendingSizes, recommendedNow])
+    if (!collectionOnly && sort === 'recommended' && !pendingSizes) lastRecommendedRef.current = recommendedNow
+  }, [collectionOnly, sort, pendingSizes, recommendedNow])
   // Freeze row order while sizes stream in (no jumping rows): keep the last settled
   // Recommended order on screen during later chunk loads instead of flipping back.
-  const visibleResults =
-    sort !== 'recommended'
+  const visibleResults = collectionOnly
+    ? results
+    : sort !== 'recommended'
       ? results
       : pendingSizes && lastRecommendedRef.current.length > 0
         ? lastRecommendedRef.current.filter((m) => results.some((r) => r.id === m.id))
@@ -1227,11 +1292,22 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
     setLoadingMore(append)
     if (!append) setSearchError(null)
     try {
-      const page = await hfSearch({ q, sort: sortVal, limit: 50, ...(skip ? { skip } : {}) }, token)
+      let page: HfModel[]
+      let rawCount = 0
+      if (collectionOnly) {
+        page = filterCollectionModels(await hfCollectionModels(EXL3_COLLECTION), q, sortVal, precision)
+      } else {
+        const raw = await hfSearch({ q, sort: sortVal, precision, limit: 50, ...(skip ? { skip } : {}) }, token)
+        rawCount = raw.length
+        // Skip counts raw rows: filtered-out EXL3 models must not make the next chunk overlap.
+        hfSkipRef.current = skip + raw.length
+        page = precision === 'all' ? withoutExl3(raw) : raw
+      }
       if (seq !== searchSeq.current) return
+      if (!append) lastRecommendedRef.current = []
       setResults((prev) => (append ? [...prev, ...page] : page))
-      setLastPageCount(page.length)
-      void fetchSizes(page, token)
+      setLastPageCount(collectionOnly ? 0 : rawCount)
+      if (!collectionOnly) void fetchSizes(page, token)
     } catch (e) {
       if (seq !== searchSeq.current) return
       setSearchError(e instanceof Error ? e.message : String(e))
@@ -1250,7 +1326,7 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
     setChunksFetched(1)
     void runSearch(debouncedQuery, sort, hfToken)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedQuery, sort, hfToken, nonce])
+  }, [debouncedQuery, sort, hfToken, nonce, collectionOnly, precision])
 
   const saveToken = async () => {
     const t = tokenInput.trim()
@@ -1296,23 +1372,45 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
     return () => window.removeEventListener('beforeunload', handler)
   }, [hfBusy])
 
-  const doDownload = async (id: string) => {
+  const doDownload = async (id: string, revision: string | null = null) => {
     setDownloadError(null)
     onDownloadStart(id)
     setActiveDownload(id)
     try {
       await apiJson<DownloadResponse>('/v1/download', {
         method: 'POST',
-        body: { repo_id: id, repo_type: 'model', ...(hfToken ? { token: hfToken } : {}) },
+        body: { repo_id: id, repo_type: 'model', ...(revision ? { revision } : {}), ...(hfToken ? { token: hfToken } : {}) },
       })
-      toast.success(`Downloaded ${id}`, { description: 'It appears in the installed list above.' })
+      toast.success(revision ? `Downloaded ${id} (${revision})` : `Downloaded ${id}`, {
+        description: 'It appears in the installed list above.',
+      })
       onDownloaded(id)
     } catch (e) {
-      const msg = describeError(e)
-      setDownloadError(msg)
-      toast.error(msg)
+      if (downloadCancelRequested) {
+        toast.info(`Download cancelled ${id}`, { description: 'Partial files were removed.' })
+        onDownloadCancelled(id)
+      } else {
+        const msg = describeError(e)
+        setDownloadError(msg)
+        toast.error(msg)
+      }
     } finally {
       if (activeDownloadRepoId === id) setActiveDownload(null)
+    }
+  }
+
+  const cancelDownload = async (id: string) => {
+    if (activeDownloadRepoId !== id || downloadCancelling) return
+    downloadCancelRequested = true
+    setDownloadCancelling(true)
+    try {
+      await apiJson<DownloadCancelResponse>('/v1/download/cancel', { method: 'POST', body: { repo_id: id } })
+    } catch (e) {
+      if (activeDownloadRepoId === id) {
+        downloadCancelRequested = false
+        setDownloadCancelling(false)
+      }
+      toast.error(describeError(e))
     }
   }
 
@@ -1320,24 +1418,91 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
     if (loading) return
     if (effectivePage < totalPages) {
       setUiPage(effectivePage + 1)
-    } else if (lastPageCount === 50) {
+    } else if (!collectionOnly && lastPageCount === 50) {
       // At the end of the loaded pool: fetch the next HF chunk and continue onto the next page.
       setUiPage(effectivePage + 1)
       setChunksFetched((c) => c + 1)
-      void runSearch(debouncedQuery, sort, hfToken, results.length, true)
+      void runSearch(debouncedQuery, sort, hfToken, hfSkipRef.current, true)
     }
   }
 
   // Recommended: keep pulling HF chunks (up to the cap) until a pageful fits this PC.
   useEffect(() => {
-    if (sort !== 'recommended' || loading || pendingSizes || effectiveBudget.totalUsableBytes === null) return
+    if (collectionOnly || sort !== 'recommended' || loading || pendingSizes || effectiveBudget.totalUsableBytes === null) return
     if (visibleResults.length >= PAGE_SIZE || lastPageCount < 50 || chunksFetched >= MAX_RECOMMENDED_CHUNKS || results.length === 0) return
     setChunksFetched((c) => c + 1)
-    void runSearch(debouncedQuery, sort, hfToken, results.length, true)
+    void runSearch(debouncedQuery, sort, hfToken, hfSkipRef.current, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sort, loading, pendingSizes, visibleResults.length, lastPageCount, chunksFetched])
 
   const confirmInvalid = confirmId !== null && isInstalled(confirmId, invalidIds)
+
+  // Download dialog: load the repo's branches on demand, then their sizes so the picker can show fit.
+  useEffect(() => {
+    if (confirmId === null) {
+      setBranches(null)
+      setBranchesLoading(false)
+      setBranchesError(null)
+      setSelectedBranch(null)
+      return
+    }
+    let alive = true
+    const repoId = confirmId
+    const sizeKey = (branch: string) => `${repoId}@${branch}`
+    setBranches(null)
+    setBranchesLoading(true)
+    setBranchesError(null)
+    setSelectedBranch(null)
+    setArch(null)
+    const cachedArch = archCacheRef.current.get(repoId)
+    if (cachedArch) {
+      setArch(cachedArch)
+    } else {
+      void hfModelConfig(repoId, hfToken).then((config) => {
+        if (!alive) return
+        const info = architectureFromConfig(config)
+        // Only cache successful reads: a gated/offline repo may work later with a token.
+        if (config) archCacheRef.current.set(repoId, info)
+        setArch(info)
+      })
+    }
+    void (async () => {
+      try {
+        const refs = sortQuantBranches(await hfRefs(repoId))
+        // Collection repos keep weights on quant sub-branches (main is empty); other repos
+        // download main, with any extra branches as alternatives.
+        const names = collectionOnly ? refs : ['main', ...refs]
+        if (!alive) return
+        const mainSize = sizesRef.current[repoId]
+        if (!collectionOnly && mainSize !== undefined && mainSize !== null) branchSizesRef.current.set(sizeKey('main'), mainSize)
+        setBranches(names.map((name) => ({ name, size: branchSizesRef.current.get(sizeKey(name)) })))
+        if (!collectionOnly) setSelectedBranch('main')
+        setBranchesLoading(false)
+        const missing = names.filter((name) => !branchSizesRef.current.has(sizeKey(name)))
+        for (let i = 0; i < missing.length; i += 6) {
+          const batch = missing.slice(i, i + 6)
+          await Promise.all(
+            batch.map(async (name) => {
+              try {
+                branchSizesRef.current.set(sizeKey(name), repoSize(await hfTree(repoId, '', name)))
+              } catch {
+                branchSizesRef.current.set(sizeKey(name), null)
+              }
+            }),
+          )
+          if (!alive) return
+          setBranches((prev) => prev?.map((b) => ({ ...b, size: branchSizesRef.current.get(sizeKey(b.name)) })) ?? prev)
+        }
+      } catch (e) {
+        if (!alive) return
+        setBranchesError(e instanceof Error ? e.message : String(e))
+        setBranchesLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [confirmId, collectionOnly, hfToken])
 
   return (
     <>
@@ -1412,7 +1577,7 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
               name="hf-search"
               aria-label="Search Hugging Face models"
               autoComplete="off"
-              placeholder="Search exllamav3 models…"
+              placeholder="Search huggingface models"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -1434,6 +1599,42 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                 <SelectItem value="lastModified">Recently updated</SelectItem>
               </SelectContent>
             </Select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Switch id="hf-collection-only" checked={collectionOnly} onCheckedChange={setCollectionOnly} />
+            <Label htmlFor="hf-collection-only" className="text-sm font-normal">
+              Turboderp EXL3 collection only
+            </Label>
+            <a
+              href={EXL3_COLLECTION_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
+            >
+              huggingface.co/collections/turboderp/exl3-models
+            </a>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Model format">
+            {([
+              ['all', 'All'],
+              ['exl3', 'EXL3'],
+              ['fp16', 'FP16'],
+              ['bf16', 'BF16'],
+            ] as const).map(([value, label]) => (
+              <Button
+                key={value}
+                type="button"
+                size="sm"
+                variant={precision === value ? 'default' : 'outline'}
+                aria-pressed={precision === value}
+                onClick={() => setPrecision(value)}
+              >
+                {label}
+              </Button>
+            ))}
+            <span className="text-xs text-muted-foreground">EXL3 is the recommended format for ExLlamaV3; All hides EXL3 models, FP16/BF16 are unquantized.</span>
           </div>
 
           {searchError ? (
@@ -1471,8 +1672,16 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
           ) : results.length === 0 && !searchError ? (
             <Empty>
               <EmptyHeader>
-                <EmptyTitle>No exllamav3 models found</EmptyTitle>
-                <EmptyDescription>Try a different search.</EmptyDescription>
+                <EmptyTitle>
+                  {collectionOnly
+                    ? debouncedQuery
+                      ? 'No collection models match'
+                      : 'No models in the Turboderp collection'
+                    : `No ${precision === 'all' ? 'text-generation' : precision.toUpperCase()} models found`}
+                </EmptyTitle>
+                <EmptyDescription>
+                  {collectionOnly ? 'Try a different search or turn off the collection filter.' : 'Try a different search.'}
+                </EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : visibleResults.length > 0 ? (
@@ -1481,7 +1690,7 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                 <TableRow>
                   <TableHead>Model</TableHead>
                   <TableHead className="w-28">Size</TableHead>
-                  <TableHead className="w-40">Actions</TableHead>
+                  <TableHead className="w-56">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1489,7 +1698,7 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                   const installed = isInstalled(m.id, installedIds)
                   const invalid = isInstalled(m.id, invalidIds)
                   const rel = relativeTime(m.lastModified)
-                  const modelSize = sizes[m.id]
+                  const modelSize = collectionOnly ? undefined : sizes[m.id]
                   const fit = fitForModelBytes(modelSize, effectiveBudget)
                   const popularity = [
                     m.downloads !== null && m.downloads > 0 ? `↓ ${formatCount(m.downloads)} downloads (30 days)` : null,
@@ -1510,19 +1719,41 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                             {m.id}
                           </a>
                           {m.pipeline_tag ? <Badge variant="secondary">{m.pipeline_tag}</Badge> : null}
+                          {modelPrecisions(m)
+                            .filter((p) => p !== 'exl3')
+                            .map((p) => (
+                              <Badge key={p} variant="outline">
+                                {p.toUpperCase()}
+                              </Badge>
+                            ))}
                           {fit === 'fits' ? <Badge>Fits your GPU</Badge> : null}
                           {fit === 'offload' ? <Badge variant="secondary">CPU offload</Badge> : null}
                         </div>
                         <p className="min-h-4 text-xs break-all text-muted-foreground">{meta}</p>
                       </TableCell>
                       <TableCell className="w-28 tabular-nums">
-                        {modelSize === undefined ? '…' : modelSize === null ? '—' : formatBytes(modelSize)}
+                        {collectionOnly ? (
+                          <span className="text-muted-foreground" title="Weights are on quant branches; choose one to see its size">
+                            Per branch
+                          </span>
+                        ) : modelSize === undefined ? (
+                          '…'
+                        ) : modelSize === null ? (
+                          '—'
+                        ) : (
+                          formatBytes(modelSize)
+                        )}
                       </TableCell>
-                      <TableCell className="w-40">
+                      <TableCell className="w-56">
                         {hfBusy === m.id ? (
-                          <Button size="sm" disabled>
-                            <Spinner /> Downloading…
-                          </Button>
+                          <div className="flex items-center gap-1">
+                            <Button size="sm" disabled>
+                              <Spinner /> {cancelling ? 'Cancelling…' : 'Downloading…'}
+                            </Button>
+                            <Button size="sm" variant="destructive" disabled={cancelling} onClick={() => void cancelDownload(m.id)}>
+                              Cancel
+                            </Button>
+                          </div>
                         ) : invalid ? (
                           <Button
                             size="sm"
@@ -1548,7 +1779,7 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
                           </Button>
                         ) : (
                           <Button size="sm" disabled={!isAdmin || hfBusy !== null} title={!isAdmin ? 'Admin key required' : undefined} onClick={() => setConfirmId(m.id)}>
-                            Download
+                            {collectionOnly ? 'Choose quant' : 'Download'}
                           </Button>
                         )}
                       </TableCell>
@@ -1605,39 +1836,123 @@ const HfBrowser = memo(function HfBrowser({ installedIds, invalidIds, isAdmin, o
               </Button>
               <span className="ml-2 text-xs text-muted-foreground">
                 Page {effectivePage} of {totalPages} · {visibleResults.length} models
-                {sort === 'recommended' && effectiveBudget.totalUsableBytes !== null ? ' that fit' : ''}
+                {!collectionOnly && sort === 'recommended' && effectiveBudget.totalUsableBytes !== null ? ' that fit' : ''}
               </span>
             </div>
           ) : null}
 
           {hfBusy ? (
             <Alert>
-              <AlertDescription>Downloads run on the server and can take a long time. Keep this page open.</AlertDescription>
+              <AlertDescription>Downloads run on the server and can take a long time. Keep this page open; use Cancel on the model row to stop and remove partial files.</AlertDescription>
             </Alert>
           ) : null}
         </CardContent>
       </Card>
 
       <AlertDialog open={confirmId !== null} onOpenChange={(open) => { if (!open) setConfirmId(null) }}>
-        <AlertDialogContent>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
           <AlertDialogHeader>
-            <AlertDialogTitle>{confirmInvalid ? `Retry ${confirmId}?` : `Download ${confirmId}?`}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {confirmInvalid
+                ? `Retry ${confirmId}?`
+                : collectionOnly
+                  ? `Choose a quant branch for ${confirmId}`
+                  : `Download ${confirmId}?`}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {confirmInvalid
-                ? `This model has an incomplete download on the server. First delete tabbyAPI/models/${confirmId?.split('/').pop()} on the server PC (in Explorer, or with: cd <suite> && ./install.sh --delete-incomplete-model ${confirmId?.split('/').pop()}), then confirm to retry. The server refuses to download into an existing folder.`
-                : "TabbyAPI downloads the model to the server's model folder. This uses network and disk; large models can take a while, and the server refuses folders that already exist. If a previous download was interrupted, delete the partial folder first (in Explorer, or with ./install.sh --delete-incomplete-model <folder> in the suite dir)."}
+                ? collectionOnly
+                  ? `This model has an incomplete download on the server. First delete tabbyAPI/models/${confirmId?.split('/').pop()} on the server PC (in Explorer, or with: cd <suite> && ./install.sh --delete-incomplete-model ${confirmId?.split('/').pop()}), then pick the quant branch to retry.`
+                  : `This model has an incomplete download on the server. First delete tabbyAPI/models/${confirmId?.split('/').pop()} on the server PC (in Explorer, or with: cd <suite> && ./install.sh --delete-incomplete-model ${confirmId?.split('/').pop()}), then confirm to retry. The server refuses to download into an existing folder.`
+                : collectionOnly
+                  ? `The weights for this model live on quant sub-branches, not main. Pick a branch; TabbyAPI checks out that revision into tabbyAPI/models/${confirmId?.split('/').pop()}. Sizes and fit below are for each branch — delete any existing folder first, the server refuses folders that already exist.`
+                  : "TabbyAPI downloads the model to the server's model folder. Pick a branch below (main is preselected); sizes and fit are shown per branch. This uses network and disk, and the server refuses folders that already exist. If a previous download was interrupted, delete the partial folder first (in Explorer, or with ./install.sh --delete-incomplete-model <folder> in the suite dir)."}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <div className="flex flex-col gap-2">
+            {budgetSummary ? <p className="text-xs text-muted-foreground">{budgetSummary}</p> : null}
+            {arch?.shape && arch.contextLength ? (
+              <p className="text-xs text-muted-foreground">
+                Context fit assumes FP16 KV cache, 1 sequence, and the model's {formatCount(arch.contextLength)}-token max context.
+              </p>
+            ) : null}
+            {branchesError ? (
+              <Alert variant="destructive">
+                <AlertDescription className="whitespace-pre-wrap">Could not load branches: {branchesError}</AlertDescription>
+              </Alert>
+            ) : null}
+            {branchesLoading ? (
+              <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+                <Spinner className="size-4" /> Loading branches…
+              </p>
+            ) : null}
+            {branches && branches.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No branches found; main will be downloaded.</p>
+            ) : null}
+            {branches && branches.length > 0 ? (
+              <RadioGroup
+                value={selectedBranch ?? ''}
+                onValueChange={setSelectedBranch}
+                className="max-h-64 gap-1 overflow-y-auto pr-1"
+                aria-label="Branch"
+              >
+                {branches.map((b) => {
+                  const details = fitDetailsForBytes(b.size, effectiveBudget)
+                  const shape = arch?.shape ?? null
+                  const ctx = arch?.contextLength ?? null
+                  const context =
+                    b.size !== undefined && b.size !== null && shape && ctx !== null
+                      ? contextFitForBytes({ weightsBytes: b.size, budget: effectiveBudget, shape, contextLength: ctx })
+                      : null
+                  return (
+                    <Label
+                      key={b.name}
+                      htmlFor={`branch-${b.name}`}
+                      className="flex cursor-pointer items-center gap-2 rounded-md border p-2 text-xs font-normal"
+                    >
+                      <RadioGroupItem value={b.name} id={`branch-${b.name}`} />
+                      <span className="min-w-0 flex-1 font-mono break-all">{b.name}</span>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {b.size === undefined ? '…' : b.size === null ? '—' : formatBytes(b.size)}
+                      </span>
+                      {context ? (
+                        context.fit === 'performance_optimal' ? (
+                          <Badge className="shrink-0" title={`KV cache ${formatBytes(context.kvCacheBytes ?? 0)} at ${formatCount(ctx ?? 0)} tokens`}>Fits GPU</Badge>
+                        ) : context.fit === 'context_fit' ? (
+                          <Badge variant="secondary" className="shrink-0" title={`KV cache ${formatBytes(context.kvCacheBytes ?? 0)}`}>
+                            CPU offload · ~{formatGiB(context.offloadBytes ?? 0)} GB
+                          </Badge>
+                        ) : context.fit === 'weights_fit' ? (
+                          <Badge variant="outline" className="shrink-0" title="Weights fit, but the KV cache at the model's max context exceeds GPU + RAM">KV exceeds RAM</Badge>
+                        ) : (
+                          <Badge variant="outline" className="shrink-0">Too large</Badge>
+                        )
+                      ) : null}
+                      {!context && b.size !== undefined && b.size !== null && details.fit === 'fits' ? <Badge className="shrink-0">Fits GPU</Badge> : null}
+                      {!context && b.size !== undefined && b.size !== null && details.fit === 'offload' ? (
+                        <Badge variant="secondary" className="shrink-0">CPU offload · ~{formatGiB(details.offloadBytes ?? 0)} GB to RAM</Badge>
+                      ) : null}
+                      {!context && b.size !== undefined && b.size !== null && details.fit === 'too-big' ? (
+                        <Badge variant="outline" className="shrink-0">Too large by ~{formatGiB(details.overBytes ?? 0)} GB</Badge>
+                      ) : null}
+                    </Label>
+                  )
+                })}
+              </RadioGroup>
+            ) : null}
+          </div>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
+              disabled={collectionOnly && (branchesLoading || branchesError !== null || branches === null || (branches.length > 0 && selectedBranch === null))}
               onClick={() => {
                 const id = confirmId
+                const revision = selectedBranch
                 setConfirmId(null)
-                if (id) void doDownload(id)
+                if (id) void doDownload(id, revision)
               }}
             >
-              {confirmInvalid ? 'Retry download' : 'Download'}
+              {confirmInvalid ? 'Retry download' : selectedBranch !== null && selectedBranch !== 'main' ? 'Download branch' : 'Download'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

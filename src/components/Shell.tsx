@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Check, Copy, Download, Eye, EyeOff, Info, LogOut, Monitor, Moon, Sun } from 'lucide-react'
 import { apiJson, describeError, isUnauthorized } from '@/api/client'
 import type { AuthPermissionResponse, HealthCheckResponse, ModelCard } from '@/api/types'
+import { syncStartupModel } from '@/lib/startup'
 import {
   applyTheme, clearSession, DEFAULT_BASE_URL, getThemeChoice, MODEL_CHANGED_EVENT, setTheme, settings, subscribeSettings, updateSettings,
 } from '@/settings'
@@ -40,6 +41,15 @@ const THEME_ITEMS: { value: ThemeChoice; label: string; icon: typeof Monitor }[]
   { value: 'light', label: 'Light', icon: Sun },
   { value: 'dark', label: 'Dark', icon: Moon },
 ]
+
+interface NetworkAccessState {
+  host: string
+  port?: number
+  tailscale_ip?: string | null
+  restarting?: boolean
+  requires_restart?: boolean
+  rebind_pending?: boolean
+}
 
 export default function Shell() {
   const [permission, setPermission] = useState<string | null>(null)
@@ -114,13 +124,22 @@ export default function Shell() {
     }
   }, [refresh, refreshModel])
 
+  // Existing stars predate the startup-model setting: seed config.yml's
+  // model_name from the latest star when none is configured yet.
+  useEffect(() => {
+    if (permission !== 'admin') return
+    void syncStartupModel().catch(() => {
+      // Non-fatal: starring in the Models tab reports startup-model errors.
+    })
+  }, [permission])
+
   const openConn = () => {
     setDraftBase(settings.baseUrl)
     setDraftKey(settings.apiKey)
     setShowKey(false)
     setShowConn(true)
     setExposeRemote(null)
-    void apiJson<{ host: string; port?: number }>('/v1/network/access')
+    void apiJson<NetworkAccessState>('/v1/network/access')
       .then((r) => {
         setExposeRemote(r.host === '0.0.0.0')
         if (r.port) setAccessPort(r.port)
@@ -129,20 +148,46 @@ export default function Shell() {
   }
 
   const setExpose = async (on: boolean) => {
+    if (accessBusy) return
+    const previous = exposeRemote
+    const expectedHost = on ? '0.0.0.0' : '127.0.0.1'
     setAccessBusy(true)
     setExposeRemote(on)
     try {
-      const r = await apiJson<{ host: string; requires_restart?: boolean; tailscale_ip?: string | null }>('/v1/network/access', {
+      const r = await apiJson<NetworkAccessState>('/v1/network/access', {
         method: 'POST',
-        body: { host: on ? '0.0.0.0' : '127.0.0.1' },
+        body: { host: expectedHost },
       })
-      if (on && r.tailscale_ip) {
-        toast.success(`Exposure on — restart TabbyAPI to apply; other devices connect via http://${r.tailscale_ip}:${accessPort}`)
-      } else {
-        toast.success(on ? 'Exposure on — restart TabbyAPI to apply' : 'Local-only saved — restart TabbyAPI to apply')
+      if (r.restarting || r.rebind_pending) {
+        const deadline = Date.now() + 20_000
+        let applied = false
+        while (Date.now() < deadline) {
+          const pause = Promise.withResolvers<void>()
+          setTimeout(pause.resolve, 250)
+          await pause.promise
+          try {
+            const cur = await apiJson<NetworkAccessState>('/v1/network/access')
+            if (!cur.rebind_pending && cur.host === expectedHost) {
+              if (cur.port) setAccessPort(cur.port)
+              applied = true
+              break
+            }
+          } catch {
+            // Expected while TabbyAPI is between listeners during the in-process rebind.
+          }
+        }
+        if (!applied) throw new Error('TabbyAPI did not come back after rebinding.')
+      } else if (r.requires_restart) {
+        throw new Error('TabbyAPI could not restart automatically; restart it manually.')
       }
+      if (on && r.tailscale_ip) {
+        toast.success(`Exposure on — other devices can connect via http://${r.tailscale_ip}:${r.port ?? accessPort}`)
+      } else {
+        toast.success(on ? 'Exposure on — TabbyAPI rebound to 0.0.0.0' : 'Local-only — TabbyAPI rebound to 127.0.0.1')
+      }
+      void refresh()
     } catch (e) {
-      setExposeRemote(!on)
+      setExposeRemote(previous ?? !on)
       toast.error(describeError(e))
     } finally {
       setAccessBusy(false)
@@ -308,8 +353,9 @@ export default function Shell() {
                 <FieldLabel htmlFor="conn-expose">Expose outside this machine (0.0.0.0)</FieldLabel>
               </div>
               <FieldDescription>
-                Binds TabbyAPI to all network adapters so devices on your LAN/Tailscale can connect. Takes effect after restarting
-                TabbyAPI; an admin key is required{exposeRemote === null ? ' (could not read current setting)' : ''}.
+                Binds TabbyAPI to all network adapters so devices on your LAN/Tailscale can connect. Applies automatically by
+                rebinding the backend (the loaded model stays in memory); an admin key is
+                required{exposeRemote === null ? ' (could not read current setting)' : ''}.
               </FieldDescription>
             </Field>
           </FieldGroup>

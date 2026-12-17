@@ -92,7 +92,7 @@ Docker notes: needs Compose ≥ 2.24.4 (Docker Desktop 4.27+) for the port overr
 Against an already-running TabbyAPI (start it per TabbyAPI's own docs, e.g. `start.bat`/`start.py`; default `http://127.0.0.1:5000`):
 
 ```bash
-npm install
+npm ci
 npm run dev        # http://localhost:5173
 npm run build      # production build into dist/
 npm run preview    # serve the build on http://localhost:5173
@@ -101,6 +101,8 @@ npm run lint
 ```
 
 ## Connection setup
+
+If an install rewrites `tabbyAPI/config.yml` or `api_tokens.yml`, it keeps the previous contents as `config.yml.bak` / `api_tokens.yml.bak` (restore with `cp tabbyAPI/config.yml.bak tabbyAPI/config.yml`). A failed render restores them automatically.
 
 The app stores settings (`baseUrl`, `apiKey`, markdown mode) in `localStorage` under `tabby-ui.settings`, the same key the built-in UI uses, so keys carry over between the two clients. This app's own theme choice (System/Light/Dark, header menu) is stored separately under `exllamawebui.theme`; the built-in UI's `theme` value is preserved unchanged.
 
@@ -116,6 +118,12 @@ The app stores chats under `exllamawebui.chat.v2` (images in IndexedDB) and migr
 
 For the browser to call the backend cross-origin, TabbyAPI's `network.allowed_origins` must permit the WebUI origin. The installer manages it from `config.toml` (`webui.port`/`tabbyapi.host`), writing `["http://localhost:<webui_port>", "http://127.0.0.1:<webui_port>"]` (plus the host origin when the host is not loopback) into `tabbyAPI/config.yml` on every install/start. If chats fail with network errors, check that setting and restart TabbyAPI.
 
+Toggling **Connection → Expose outside this machine (0.0.0.0)** persists `network.host` to `tabbyAPI/config.yml` and `config.toml`, then rebinds TabbyAPI to the new address in-process automatically; the loaded model stays in memory. The dashboard waits for the backend to answer on the new listener and reports the Tailscale URL when available.
+
+### Startup model
+
+Starring a model in **Server & models → Models** writes its name to `model.model_name` in `tabbyAPI/config.yml` via `POST /v1/model/startup`, so TabbyAPI loads it on the next server start (`./start.sh`). The most recently starred model is the startup model; unstarring it falls back to the next most recent star, or clears `model_name` when none remain. An existing browser star seeds an empty `model_name` the next time the dashboard opens with the admin key.
+
 ### API key vs admin key
 
 - **API key**: chat, notebook, status polling, lists (limited to the loaded
@@ -128,7 +136,27 @@ For the browser to call the backend cross-origin, TabbyAPI's `network.allowed_or
 
 ## Sign in
 
-Opening the app shows a sign-in screen before any dashboard content. A TabbyAPI key is required for every request: the admin key also unlocks model loading and downloads, an api key is enough for chat (keys are in `api_tokens.yml` in the TabbyAPI folder, and the server prints both when it starts). **Keep me signed in for 30 days** stores the login in the browser for 30 days; left unchecked, the login lasts until the browser is closed. The `#key=<admin key>` link the server/installer prints is a one-click remembered login (30 days). A key already saved by the built-in UI stays signed in. Use **Sign out** in the header to end the session.
+Opening the app shows a sign-in screen before any dashboard content. A TabbyAPI key is required for every request: the admin key also unlocks model loading and downloads, an api key is enough for chat (keys are in `api_tokens.yml` in the TabbyAPI folder, and the server prints both when it starts). **Keep me signed in for 30 days** stores the login in the browser for 30 days; left unchecked, the login lasts until the browser is closed and is kept in `sessionStorage` only (never written to `localStorage`). The `#key=<admin key>` link the server/installer prints is a one-click remembered login (30 days). A key already saved by the built-in UI stays signed in. Use **Sign out** in the header to end the session.
+
+## Security
+
+- **Where keys live**: the key is kept in memory and in `tabby-ui.settings` (`localStorage`, shared with the built-in UI) or in `exllamawebui.session` (`localStorage` for a remembered login, `sessionStorage` otherwise). The `#key=` link is persisted and stripped from the address bar on load. Chats are stored unencrypted in `localStorage`/IndexedDB: anyone with access to the browser profile can read them.
+- **Admin authorization is server-side**: TabbyAPI checks the admin key on admin routes (`check_admin_key`); the dashboard's "Admin key required" hints gate convenience only. Use an api key for inference-only clients, and rotate keys in `tabbyAPI/api_tokens.yml` if one may have leaked.
+- **Content Security Policy**: the production build injects a CSP meta tag (`vite.config.ts`): scripts from the app origin only, `object-src 'none'`, images limited to self/data/blob. `connect-src` stays `http: https:` because the TabbyAPI base URL is runtime-configurable and the model browser calls huggingface.co. The dev server is exempt (React refresh needs inline scripts). CSP is defense in depth, not a substitute for not exposing the server.
+- **Binding to `0.0.0.0`** (`--host 0.0.0.0`, the Connection toggle, or `host = "0.0.0.0"` in `config.toml`) makes TabbyAPI **and** the dashboard reachable from every device on the network, not just this machine. Anyone who can reach the dashboard can try keys; anyone with the admin key can load models, change samplers, and download files. Do not expose it on untrusted networks (cafés, offices, guest Wi-Fi) without a firewall.
+
+### Restricting access to Tailscale only
+
+Tailscale gives encrypted device-to-device access without opening ports to the internet; combine it with a firewall so only Tailscale peers (100.64.0.0/10) can connect:
+
+- **Linux (ufw)**: `sudo ufw default deny incoming && sudo ufw allow in on tailscale0 && sudo ufw enable` (allows everything only over the Tailscale interface; narrow with `to any port 5000 proto tcp` / `port 5173`).
+- **Windows (PowerShell, admin)**: restrict the inbound rules for ports 5000 and 5173 to the Tailscale range:
+  ```powershell
+  New-NetFirewallRule -DisplayName "TabbyAPI (Tailscale)" -Direction Inbound -Protocol TCP -LocalPort 5000,5173 -RemoteAddress 100.64.0.0/10 -Action Allow
+  ```
+  and block the same ports from other addresses, or leave the default inbound-deny profile as is.
+- **Tailscale ACLs** can additionally limit which devices may reach this machine at all (admin console → Access controls).
+- For HTTPS over Tailscale, `tailscale serve --bg 5173` (and 5000 for the API) terminates TLS on the tailnet name; then set the base URL to the `https://<machine>.<tailnet>.ts.net` origin.
 
 ## Pinned backend compatibility
 
@@ -140,7 +168,7 @@ Opening the app shows a sign-in screen before any dashboard content. A TabbyAPI 
 |---|---|---|
 | `/` Chat | Streaming chat, sessions (browser-local), images, sampler panel, override presets | `POST /v1/chat/completions`, `GET /v1/sampling/overrides`, `POST /v1/sampling/override/switch|unload` |
 | `/notebook` | Raw-text editor, Step/Generate, continuations | `POST /v1/completions`, `POST /v1/continuations` |
-| `/status` | Live tab (jobs/cache/token rates, job inspector sheet) and Models tab (schema-driven model load/unload/save, YAML load-config box; Add from Hugging Face (exllamav3 search, download to the server's model folder)) | `GET /v1/status`, `GET /v1/status/jobs/{id}` (+cancel), `GET/POST /v1/model*`, `GET /props`, `POST /v1/download` |
+| `/status` | Live tab (jobs/cache/token rates, job inspector sheet) and Models tab (schema-driven model load/unload/save, YAML load-config box, stars that load on server start, Add from Hugging Face (exllamav3 search, optional Turboderp EXL3 collection-only toggle with per-quant branch picker/sizes, download to the server's model folder, cancel an active download with partial-file cleanup)) | `GET /v1/status`, `GET /v1/status/jobs/{id}` (+cancel), `GET/POST /v1/model*`, `GET /props`, `POST /v1/download`, `POST /v1/download/cancel` |
 | `/admin` | Health/serviceinfo overview | `/health`, `/.well-known/serviceinfo`, `/openapi.json`, `/redoc` |
 | `/admin/loras` | LoRA list, per-LoRA load with scaling, unload all | `/v1/loras`, `/v1/lora`, `/v1/lora/load|unload` |
 | `/admin/templates` | Templates, switch/unload, apply-template preview | `/v1/templates`, `/v1/template/switch|unload`, `/v1/apply-template` |

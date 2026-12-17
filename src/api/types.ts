@@ -110,6 +110,9 @@ export interface ModelLoadConfigResponse {
   ignored: string[]
   yaml: string
 }
+export interface ModelStartupResponse {
+  model_name: string | null
+}
 export interface EmbeddingModelLoadRequest {
   embedding_model_name: string
   embeddings_device?: string | null
@@ -228,6 +231,9 @@ export interface DownloadRequest {
 }
 export interface DownloadResponse {
   download_path: string
+}
+export interface DownloadCancelResponse {
+  cancelled: boolean
 }
 export interface AuthPermissionResponse {
   permission: string

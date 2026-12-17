@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatBytes, formatCount, hfHeaders, hfSearch, hfSearchUrl, hfTree, isInstalled, paginate, repoSize } from './hf'
+import { filterCollectionModels, formatBytes, formatCount, hfCollectionModels, hfHeaders, hfModelConfig, hfRefs, hfSearch, hfSearchUrl, hfTree, isInstalled, modelPrecisions, paginate, repoSize, sortQuantBranches, withoutExl3 } from './hf'
+import type { HfModel } from './hf'
 
 describe('hfHeaders', () => {
   it('returns no headers for an empty token', () => {
@@ -11,9 +12,10 @@ describe('hfHeaders', () => {
 })
 
 describe('hfSearchUrl', () => {
-  it('filters by exllamav3 tag and carries search/sort without other=', () => {
+  it('lists all text-generation models by default and carries search/sort without other=', () => {
     const url = hfSearchUrl({ q: 'qwen', sort: 'likes' })
-    expect(url).toContain('filter=exllamav3')
+    expect(url).toContain('filter=text-generation&filter=safetensors')
+    expect(url).not.toContain('filter=exllamav3')
     expect(url).toContain('search=qwen')
     expect(url).toContain('sort=likes')
     expect(url).not.toContain('other=')
@@ -29,6 +31,14 @@ describe('hfSearchUrl', () => {
     expect(url).toContain('expand[]=downloadsAllTime')
     expect(url).toContain('expand[]=likes')
     expect(url).toContain('expand[]=lastModified')
+    expect(url).toContain('expand[]=createdAt')
+  })
+  it('switches tag filters per precision: exl3, then unquantized fp16/bf16 text-generation safetensors', () => {
+    expect(hfSearchUrl({ q: '', sort: 'downloads', precision: 'exl3' })).toContain('filter=exl3&')
+    const fp16 = hfSearchUrl({ q: '', sort: 'downloads', precision: 'fp16' })
+    expect(fp16).toContain('filter=fp16&filter=text-generation&filter=safetensors')
+    expect(fp16).not.toContain('filter=exllamav3')
+    expect(hfSearchUrl({ q: '', sort: 'downloads', precision: 'bf16' })).toContain('filter=bf16&filter=text-generation&filter=safetensors')
   })
 })
 
@@ -57,6 +67,43 @@ describe('hfSearch parsing', () => {
     expect(second.downloadsAllTime).toBe(644317)
     expect(second.likes).toBe(52)
   })
+  it('hfCollectionModels fetches collection members by author and preserves collection order', async () => {
+    const fetchMock = vi.fn(async (url: unknown, _init?: unknown) => {
+      const href = String(url)
+      if (href.includes('/collections/test-owner/test-col')) {
+        return {
+          ok: true,
+          json: async () => ({
+            items: [
+              { type: 'model', id: 'owner-a/M2', author: 'owner-a' },
+              { type: 'dataset', id: 'owner-a/ds', author: 'owner-a' },
+              { type: 'model', id: 'owner-a/M1', author: 'owner-a' },
+            ],
+          }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => [
+          { id: 'owner-a/M1', downloads: 9, createdAt: '2026-01-01T00:00:00Z', cardData: { license: 'mit', tags: ['qwen'] } },
+          { id: 'owner-a/Extra', downloads: 99 },
+          { id: 'owner-a/M2', downloads: 5, likes: 3 },
+        ],
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const models = await hfCollectionModels('test-owner/test-col')
+    expect(models.map((m) => m.id)).toEqual(['owner-a/M2', 'owner-a/M1'])
+    expect(models[1]).toMatchObject({ downloads: 9, license: 'mit', createdAt: '2026-01-01T00:00:00Z', tags: ['qwen'] })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[0][1]).toBeUndefined()
+    expect(fetchMock.mock.calls[1][1]).toBeUndefined()
+    const authorUrl = String(fetchMock.mock.calls[1][0])
+    expect(authorUrl).toContain('/models?author=owner-a&limit=1000')
+    expect(authorUrl).toContain('expand[]=createdAt')
+    await hfCollectionModels('test-owner/test-col')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
   it('hfTree is recursive and prefers lfs.size', async () => {
     const fetchMock = vi.fn(async (..._args: unknown[]) => ({
       ok: true,
@@ -70,6 +117,141 @@ describe('hfSearch parsing', () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain('/models/a/b/tree/main?recursive=true')
     expect(String(fetchMock.mock.calls[0][0])).not.toContain('%2F')
     expect(repoSize(tree)).toBe(1000)
+  })
+  it('fetches a named branch tree without attaching a token', async () => {
+    const fetchMock = vi.fn(async (..._args: unknown[]) => ({
+      ok: true,
+      json: async () => [{ type: 'file', path: 'model.safetensors', lfs: { size: 41099223994 } }],
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const tree = await hfTree('turboderp/Qwen4-35B-A3B-exl3', '', '4.17bpw_h5_ng8')
+    const url = String(fetchMock.mock.calls[0][0])
+    expect(url).toContain('/models/turboderp/Qwen4-35B-A3B-exl3/tree/4.17bpw_h5_ng8?recursive=true')
+    expect(fetchMock.mock.calls[0][1]).toEqual({ headers: {} })
+    expect(repoSize(tree)).toBe(41099223994)
+  })
+})
+
+describe('hfRefs and sortQuantBranches', () => {
+  it('lists non-main branches without auth and caches the request', async () => {
+    const fetchMock = vi.fn(async (..._args: unknown[]) => ({
+      ok: true,
+      json: async () => ({
+        branches: [
+          { name: 'main', targetCommit: 'a' },
+          { name: '4.17bpw_h5_ng8', targetCommit: 'b' },
+          { name: '2.17bpw_h3_ng8', targetCommit: 'c' },
+          { bad: true },
+        ],
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const branches = await hfRefs('test-owner/test-branches')
+    expect(branches).toEqual(['4.17bpw_h5_ng8', '2.17bpw_h3_ng8'])
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/models/test-owner/test-branches/refs')
+    expect(fetchMock.mock.calls[0][1]).toBeUndefined()
+    await hfRefs('test-owner/test-branches')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+  it('sorts branches by numeric bpw ascending with non-bpw names last', () => {
+    expect(sortQuantBranches(['SCP_6.00bpw', 'mainless', '2.20bpw', '10.0bpw', '2.20bpw', 'abc'])).toEqual([
+      '2.20bpw',
+      'SCP_6.00bpw',
+      '10.0bpw',
+      'abc',
+      'mainless',
+    ])
+  })
+})
+
+describe('filterCollectionModels', () => {
+  const make = (id: string, extra: Partial<HfModel> = {}): HfModel => ({
+    id,
+    likes: null,
+    downloads: null,
+    downloadsAllTime: null,
+    createdAt: null,
+    pipeline_tag: null,
+    lastModified: null,
+    license: null,
+    base_model: null,
+    tags: [],
+    ...extra,
+  })
+  it('filters by query across id/tags/base model and sorts selected fields', () => {
+    const models = [
+      make('turboderp/Qwen4-35B-exl3', { downloads: 10, likes: 2, createdAt: '2026-01-02T00:00:00Z', tags: ['qwen'] }),
+      make('turboderp/Llama3-8B-exl3', { downloads: 30, likes: 1, createdAt: '2026-03-01T00:00:00Z', base_model: 'meta-llama/Llama-3' }),
+      make('turboderp/Gemma-9B-exl3', { downloads: 20, likes: 9, createdAt: '2026-02-01T00:00:00Z' }),
+    ]
+    expect(filterCollectionModels(models, 'qwen', 'downloads').map((m) => m.id)).toEqual(['turboderp/Qwen4-35B-exl3'])
+    expect(filterCollectionModels(models, 'llama-3', 'downloads').map((m) => m.id)).toEqual(['turboderp/Llama3-8B-exl3'])
+    expect(filterCollectionModels(models, '', 'downloads').map((m) => m.id)).toEqual([
+      'turboderp/Llama3-8B-exl3',
+      'turboderp/Gemma-9B-exl3',
+      'turboderp/Qwen4-35B-exl3',
+    ])
+    expect(filterCollectionModels(models, '', 'likes').map((m) => m.id)).toEqual([
+      'turboderp/Gemma-9B-exl3',
+      'turboderp/Qwen4-35B-exl3',
+      'turboderp/Llama3-8B-exl3',
+    ])
+    expect(filterCollectionModels(models, '', 'createdAt').map((m) => m.id)).toEqual([
+      'turboderp/Llama3-8B-exl3',
+      'turboderp/Gemma-9B-exl3',
+      'turboderp/Qwen4-35B-exl3',
+    ])
+    expect(filterCollectionModels(models, '', 'recommended').map((m) => m.id)).toEqual([
+      'turboderp/Llama3-8B-exl3',
+      'turboderp/Gemma-9B-exl3',
+      'turboderp/Qwen4-35B-exl3',
+    ])
+  })
+  it('narrows the collection by weight format before searching', () => {
+    const mixed = [
+      make('turboderp/Qwen4-35B-exl3', { downloads: 10, tags: ['qwen'] }),
+      make('turboderp/Mistral-7B-fp16', { downloads: 5, tags: ['fp16'] }),
+    ]
+    expect(filterCollectionModels(mixed, '', 'downloads', 'fp16').map((m) => m.id)).toEqual(['turboderp/Mistral-7B-fp16'])
+    expect(filterCollectionModels(mixed, 'qwen', 'downloads', 'fp16')).toEqual([])
+    expect(filterCollectionModels(mixed, '', 'downloads', 'exl3').map((m) => m.id)).toEqual(['turboderp/Qwen4-35B-exl3'])
+  })
+})
+
+describe('modelPrecisions', () => {
+  it('reads weight formats from the id and tags, bpw counting as EXL3', () => {
+    expect(modelPrecisions({ id: 'a/b', tags: ['exl3', 'exllamav3', 'safetensors'] })).toEqual(['exl3'])
+    expect(modelPrecisions({ id: 'a/b', tags: ['4.17bpw', 'text-generation'] })).toEqual(['exl3'])
+    expect(modelPrecisions({ id: 'turboderp/Qwen4-35B-exl3', tags: [] })).toEqual(['exl3'])
+    expect(modelPrecisions({ id: 'a/b', tags: ['FP16'] })).toEqual(['fp16'])
+    expect(modelPrecisions({ id: 'a/b', tags: ['bfloat16'] })).toEqual(['bf16'])
+    expect(modelPrecisions({ id: 'a/b', tags: ['safetensors'] })).toEqual([])
+  })
+})
+
+describe('withoutExl3', () => {
+  it('drops EXL3 rows so All does not repeat the EXL3 chip', () => {
+    const rows = [
+      { id: 'a/Qwen-exl3', tags: [] },
+      { id: 'a/Llama-fp16', tags: ['fp16'] },
+      { id: 'a/Thing', tags: ['4.5bpw'] },
+    ]
+    expect(withoutExl3(rows)).toEqual([{ id: 'a/Llama-fp16', tags: ['fp16'] }])
+  })
+})
+
+describe('hfModelConfig', () => {
+  it('fetches config.json from the repo and tolerates failures', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      calls.push(url)
+      return new Response(JSON.stringify({ num_hidden_layers: 32 }), { status: 200 })
+    })
+    expect(await hfModelConfig('org/model')).toEqual({ num_hidden_layers: 32 })
+    expect(calls[0]).toBe('https://huggingface.co/org/model/resolve/main/config.json')
+    vi.stubGlobal('fetch', async () => new Response('nope', { status: 404 }))
+    expect(await hfModelConfig('org/missing')).toBeNull()
+    vi.unstubAllGlobals()
   })
 })
 

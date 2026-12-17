@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { api, apiJson, describeError } from '@/api/client'
@@ -11,12 +11,7 @@ import ModelsPanel from '@/components/status/ModelsPanel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Empty, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-
-interface Sample {
-  t: number
-  gen: number
-  pre: number
-}
+import { appendStatusSample, throughputSeries } from '@/lib/statusSamples'
 
 export default function StatusPage() {
   const { isAdmin } = useApp()
@@ -24,44 +19,49 @@ export default function StatusPage() {
   const tab = searchParams.get('tab') === 'models' ? 'models' : 'live'
   const [status, setStatus] = useState<StatusResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [samples, setSamples] = useState<Sample[]>([])
+  const [samples, setSamples] = useState<Parameters<typeof appendStatusSample>[0]>([])
   const [inspectorJob, setInspectorJob] = useState<StatusJob | null>(null)
+  const inFlightRef = useRef<AbortController | null>(null)
 
+  // Single-flight: a slow backend never overlaps polls, and an unmount aborts the request.
   const fetchStatus = useCallback(async () => {
+    if (inFlightRef.current) return
+    const ctrl = new AbortController()
+    inFlightRef.current = ctrl
     try {
-      const s = await apiJson<StatusResponse>('/v1/status')
+      const s = await apiJson<StatusResponse>('/v1/status', { signal: ctrl.signal })
+      if (ctrl.signal.aborted) return
       setStatus(s)
       setError(null)
-      const now = Date.now()
-      setSamples((prev) => [...prev, { t: now, gen: s.generated_tokens, pre: s.prefilled_tokens }].slice(-300))
+      setSamples((prev) => appendStatusSample(prev, { t: Date.now(), gen: s.generated_tokens, pre: s.prefilled_tokens }))
     } catch (e) {
-      setError(describeError(e))
+      // Keep the last good status and measurements on temporary failures.
+      if (!ctrl.signal.aborted) setError(describeError(e))
+    } finally {
+      if (inFlightRef.current === ctrl) inFlightRef.current = null
     }
   }, [])
 
   useEffect(() => {
-    void fetchStatus()
-    const id = setInterval(() => {
-      if (!document.hidden) void fetchStatus()
-    }, 1000)
-    return () => clearInterval(id)
+    let stopped = false
+    let timer: number | null = null
+    // Recursive timeout instead of an interval: the next poll starts only after this one settles.
+    const loop = async () => {
+      if (stopped) return
+      if (!document.hidden) await fetchStatus()
+      if (stopped) return
+      timer = window.setTimeout(() => void loop(), 1000)
+    }
+    void loop()
+    return () => {
+      stopped = true
+      if (timer !== null) window.clearTimeout(timer)
+      inFlightRef.current?.abort()
+      inFlightRef.current = null
+    }
   }, [fetchStatus])
 
-  const series = useMemo(() => {
-    const gen: number[] = []
-    const pre: number[] = []
-    for (let i = 1; i < samples.length; i++) {
-      const dt = (samples[i].t - samples[i - 1].t) / 1000
-      if (dt > 0) {
-        gen.push((samples[i].gen - samples[i - 1].gen) / dt)
-        pre.push((samples[i].pre - samples[i - 1].pre) / dt)
-      } else {
-        gen.push(0)
-        pre.push(0)
-      }
-    }
-    return { gen, pre }
-  }, [samples])
+  const series = useMemo(() => throughputSeries(samples), [samples])
 
   const cancelJob = async (job: StatusJob) => {
     try {

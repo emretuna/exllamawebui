@@ -84,13 +84,32 @@ export function getThemeChoice(): ThemeChoice {
   return loadThemeChoice()
 }
 
+// A key from a non-remembered sign-in lives in memory + sessionStorage only; writes
+// of other settings must not leak it into the shared localStorage settings.
+let apiKeyEphemeral = false
+
+function storedApiKey(): string {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : null
+    if (!parsed || typeof parsed !== 'object' || !('apiKey' in parsed)) return ''
+    return typeof parsed.apiKey === 'string' ? parsed.apiKey : ''
+  } catch {
+    return ''
+  }
+}
+
+function notifySettings(): void {
+  for (const fn of listeners) fn()
+}
+
 export function persistSettings(): void {
   try {
     localStorage.setItem(
       SETTINGS_KEY,
       JSON.stringify({
         baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
+        apiKey: apiKeyEphemeral ? storedApiKey() : settings.apiKey,
         markdown: settings.markdown,
         ...(rawTheme !== undefined ? { theme: rawTheme } : {}),
       }),
@@ -98,7 +117,7 @@ export function persistSettings(): void {
   } catch {
     // Storage unavailable/full: settings live for this tab only.
   }
-  for (const fn of listeners) fn()
+  notifySettings()
 }
 
 export function subscribeSettings(fn: () => void): () => void {
@@ -167,7 +186,7 @@ export function loadSession(): Session | null {
       // legacy fallback would resurrect the expired login forever.
       if (settings.apiKey && settings.apiKey === parsed.apiKey) {
         settings.apiKey = ''
-        persistSettings()
+        if (!apiKeyEphemeral) persistSettings()
       }
       return null
     }
@@ -193,7 +212,15 @@ export function saveSession(apiKey: string, permission: Session['permission'], r
   } catch {
     // Blocked storage must not break login; settings.apiKey below still works for the tab.
   }
-  updateSettings({ apiKey })
+  if (remember) {
+    apiKeyEphemeral = false
+    updateSettings({ apiKey })
+  } else {
+    // Not remembered: this tab only, never the shared localStorage settings.
+    apiKeyEphemeral = true
+    settings.apiKey = apiKey
+    notifySettings()
+  }
 }
 
 export function clearSession(): void {
@@ -207,6 +234,7 @@ export function clearSession(): void {
   } catch {
     // storage unavailable
   }
+  apiKeyEphemeral = false
   updateSettings({ apiKey: '' })
 }
 

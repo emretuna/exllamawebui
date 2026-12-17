@@ -16,6 +16,14 @@ function effectiveOverrides(r: SamplerOverrideListResponse): Record<string, Samp
   return { ...base, ...model }
 }
 
+function validateCustomOverrides(parsed: unknown): string | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'Custom overrides must be a JSON object.'
+  }
+  if (Object.keys(parsed).length === 0) return 'Enter at least one override.'
+  return null
+}
+
 export default function OverridePresetCard({
   overrides,
   onOverridesChange,
@@ -81,13 +89,20 @@ export default function OverridePresetCard({
       setCustomError(`Invalid JSON: ${e instanceof Error ? e.message : String(e)}`)
       return
     }
+    const shapeError = validateCustomOverrides(parsed)
+    if (shapeError) {
+      setCustomError(shapeError)
+      return
+    }
     setBusy(true)
     try {
       await api('/v1/sampling/override/switch', { method: 'POST', body: { overrides: parsed } })
       toast.success('Custom sampler overrides applied')
       await load()
     } catch (e) {
-      toast.error(describeError(e))
+      const message = describeError(e)
+      setCustomError(message)
+      toast.error(message)
     } finally {
       setBusy(false)
     }
@@ -98,6 +113,7 @@ export default function OverridePresetCard({
   if (modelPreset) infoParts.push(`Model preset: ${modelPreset}.`)
   if (overrideCount > 0) infoParts.push(`${overrideCount} server override(s) in effect; unset controls show them as defaults.`)
   if (isAdmin || permission === 'admin') infoParts.push('Changing the preset affects every client of this server.')
+  else infoParts.push('An admin key is required to change server sampler overrides.')
 
   return (
     <Card>
@@ -108,7 +124,7 @@ export default function OverridePresetCard({
       <CardContent className="flex flex-col gap-3">
         <Field>
           <FieldLabel>Preset</FieldLabel>
-          <Select value={presetSel} onValueChange={setPresetSel}>
+          <Select value={presetSel} onValueChange={setPresetSel} disabled={gate.disabled}>
             <SelectTrigger className="w-full">
               <SelectValue />
             </SelectTrigger>
@@ -129,7 +145,16 @@ export default function OverridePresetCard({
         </div>
         <Field>
           <FieldLabel>Custom overrides (JSON)</FieldLabel>
-          <Textarea rows={3} value={custom} onChange={(e) => setCustom(e.target.value)} placeholder={'{"temperature": 0.7}'} />
+          <Textarea
+            rows={3}
+            value={custom}
+            disabled={gate.disabled}
+            onChange={(e) => {
+              setCustom(e.target.value)
+              setCustomError(null)
+            }}
+            placeholder={'{"temperature": {"override": 0.7, "force": false}}'}
+          />
           {customError ? <FieldError>{customError}</FieldError> : null}
         </Field>
         <div>

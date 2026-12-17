@@ -648,6 +648,23 @@ check_compose_version() { # !override needs Compose >= 2.24.4
 # ---- Render tabbyAPI/config.yml + api_tokens.yml from config.toml ----
 BACKEND_DIR="$SUITE_DIR/tabbyAPI"
 ADMIN_KEY=""
+# Files rewritten this run; on a failed render they are restored from their .bak.
+BACKUPS=()
+
+backup_file() { # $1 file: keep a .bak of the current contents before regenerating
+  local f="$1"
+  [ -f "$f" ] || return 0
+  cp -p "$f" "$f.bak" || die "Could not back up $f"
+  BACKUPS+=("$f")
+  log "Backed up $f to $f.bak (restore: cp \"$f.bak\" \"$f\")"
+}
+
+restore_backups() {
+  local f
+  for f in ${BACKUPS[@]+"${BACKUPS[@]}"}; do
+    [ -f "$f.bak" ] && cp -p "$f.bak" "$f" && log "Restored $f from $f.bak"
+  done
+}
 
 render_config_yml() {
   local cfg="$BACKEND_DIR/config.yml" origins tmp tmpseen tmp2
@@ -663,11 +680,13 @@ render_config_yml() {
   : > "$tmpseen"
   awk -v host="$HOST_CFG" -v port="$API_PORT" -v origins="$origins" -v seen="$tmpseen" '
     { sub(/\r$/, "") }
-    /^network:[[:space:]]*(#.*)?$/ { innet=1; print "network" > seen; print; next }
-    /^[^[:space:]#]/ { innet=0 }
+    /^network:[[:space:]]*(#.*)?$/ { innet=1; skip=0; print "network" > seen; print; next }
+    /^[^[:space:]#]/ { innet=0; skip=0 }
+    innet && /^  [A-Za-z_][A-Za-z0-9_]*:/ { skip=0 }
+    innet && skip && /^[[:space:]]+[^[:space:]#]/ { next }
     innet && /^  host:/ { print "  host: " host; print "host" > seen; next }
     innet && /^  port:/ { print "  port: " port; print "port" > seen; next }
-    innet && /^  allowed_origins:/ { print "  allowed_origins: " origins; print "allowed_origins" > seen; next }
+    innet && /^  allowed_origins:/ { print "  allowed_origins: " origins; print "allowed_origins" > seen; skip=1; next }
     { print }' "$cfg" > "$tmp"
   awk -v seen="$tmpseen" -v host="$HOST_CFG" -v port="$API_PORT" -v origins="$origins" '
     BEGIN { while ((getline l < seen) > 0) have[l]=1 }
@@ -679,6 +698,13 @@ render_config_yml() {
       next }
     { print }
     END { if (!have["network"]) { print "network:"; print "  host: " host; print "  port: " port; print "  allowed_origins: " origins } }' "$tmp" > "$tmp2"
+  if cmp -s "$tmp2" "$cfg"; then
+    # Unchanged: leave the file (and any older .bak) untouched.
+    rm -f "$tmp" "$tmpseen" "$tmp2"
+    log "$cfg already matches config.toml"
+    return 0
+  fi
+  backup_file "$cfg"
   mv "$tmp2" "$cfg"
   rm -f "$tmp" "$tmpseen"
   log "Updated $cfg network host/port/allowed_origins from config.toml"
@@ -715,6 +741,7 @@ render_api_tokens() {
   else eff_admin="$(gen_random_key)"; src_admin="generated (saved to tabbyAPI/api_tokens.yml)"; fi
   ADMIN_KEY="$eff_admin"
   if [ ! -f "$file" ] || [ "$from_toml" -eq 1 ]; then
+    backup_file "$file"
     { printf 'api_key: %s\n' "$eff_api"; printf 'admin_key: %s\n' "$eff_admin"; } > "$file.tmp"
     mv "$file.tmp" "$file"
     [ "$src_api" = "generated (saved to tabbyAPI/api_tokens.yml)" ] || [ "$src_admin" = "generated (saved to tabbyAPI/api_tokens.yml)" ] && log "api_tokens.yml: generated key(s) (saved to tabbyAPI/api_tokens.yml)"
@@ -793,8 +820,15 @@ fi
 if [ ! -d "$BACKEND_DIR" ]; then
   if [ "$LAUNCH" -eq 1 ]; then die "tabbyAPI/ not found in suite dir $SUITE_DIR (run without --launch-only first)"; fi
 else
-  render_config_yml
-  render_api_tokens
+  # Both renders must succeed: otherwise restore the previous config (no half-updated files).
+  set +e
+  render_config_yml && render_api_tokens
+  RENDER_RC=$?
+  set -e
+  if [ "$RENDER_RC" -ne 0 ]; then
+    restore_backups
+    die "Updating TabbyAPI configuration failed; previous files were restored from *.bak"
+  fi
   if [ "$METHOD" != native ]; then write_docker_override; fi
 fi
 
@@ -842,7 +876,7 @@ if [ "$LAUNCH_ONLY" -eq 0 ]; then
   if [ "$METHOD" != docker-all ]; then
     refresh_windows_path
     log "Installing WebUI dependencies and building"
-    (cd "$SCRIPT_DIR" && npm install --no-audit --no-fund) || die "npm install failed in ExllamaWebui"
+    (cd "$SCRIPT_DIR" && npm ci --no-audit --no-fund) || die "npm ci failed in ExllamaWebui (package-lock.json out of sync? run npm install locally and commit the lockfile)"
     (cd "$SCRIPT_DIR" && npm run build) || die "npm run build failed in ExllamaWebui"
     [ -d "$SCRIPT_DIR/dist" ] || die "WebUI dist/ missing after build"
     cp "$SUITE_DIR/.webui/runtime-config.js" "$SCRIPT_DIR/dist/runtime-config.js" || die "Could not copy runtime-config.js into dist/"

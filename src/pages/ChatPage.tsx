@@ -26,7 +26,7 @@ import { Input } from '@/components/ui/input'
 import {
   Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle,
 } from '@/components/ui/sheet'
-import { buildChatMessages, emptyChatAcc, reduceChatChunk } from '@/lib/chatStream'
+import { applyAssistantAcc, buildChatMessages, emptyChatAcc, overlayStream, reduceChatChunk } from '@/lib/chatStream'
 import type { ChatAcc } from '@/lib/chatStream'
 import { CHAT_CURRENT_KEY, loadSessions, newSession, saveSessions } from '@/lib/chatStore'
 import type { ChatSession } from '@/lib/chatStore'
@@ -37,6 +37,10 @@ const IMG_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/
 const MAX_IMG = 20 * 1024 * 1024
 const MAX_PIXELS = 50_000_000
 const SIDEBAR_KEY = 'exllamawebui.chat.sidebar'
+// Streaming: paint at most every 50ms; snapshot to localStorage every 800ms for reload recovery.
+const STREAM_UI_MS = 50
+const STREAM_SAVE_MS = 800
+const PERSIST_DEBOUNCE_MS = 800
 
 function readDataUrl(file: File): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>()
@@ -84,8 +88,16 @@ export default function ChatPage() {
     }
   })
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [streamView, setStreamView] = useState<{ sessionId: string; content: string; reasoning: string } | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const persistNotified = useRef(false)
+  const sessionsRef = useRef<ChatSession[]>([])
+  const loadedRef = useRef(false)
+  const currentIdRef = useRef(currentId)
+  const streamRef = useRef<{ sessionId: string; acc: ChatAcc } | null>(null)
+  const uiTimerRef = useRef<number | null>(null)
+  const saveTimerRef = useRef<number | null>(null)
+  const persistTimerRef = useRef<number | null>(null)
 
   const current = sessions.find((s) => s.id === currentId) ?? sessions[0] ?? null
 
@@ -106,17 +118,91 @@ export default function ChatPage() {
   }, [])
 
   useEffect(() => {
-    if (!loaded) return
+    sessionsRef.current = sessions
+  }, [sessions])
+
+  useEffect(() => {
+    currentIdRef.current = current?.id ?? ''
+  }, [current?.id])
+
+  useEffect(() => {
+    loadedRef.current = loaded
+  }, [loaded])
+
+  // Reads the latest sessions from the ref: usable after unmount and from stream timers.
+  const persistSessions = useCallback((list: ChatSession[]) => {
     try {
-      saveSessions(sessions)
-      if (current) localStorage.setItem(CHAT_CURRENT_KEY, current.id)
+      saveSessions(list)
+      const id = currentIdRef.current || list[0]?.id
+      if (id) localStorage.setItem(CHAT_CURRENT_KEY, id)
     } catch {
       if (!persistNotified.current) {
         persistNotified.current = true
         toast.error("Chats can't be saved in this browser")
       }
     }
-  }, [sessions, current, loaded])
+  }, [])
+
+  const persistNow = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current)
+      persistTimerRef.current = null
+    }
+    persistSessions(sessionsRef.current)
+  }, [persistSessions])
+
+  // Debounced persistence: session edits write at most once per PERSIST_DEBOUNCE_MS.
+  const schedulePersist = useCallback(() => {
+    if (persistTimerRef.current !== null) return
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null
+      persistSessions(sessionsRef.current)
+    }, PERSIST_DEBOUNCE_MS)
+  }, [persistSessions])
+
+  useEffect(() => {
+    if (!loaded) return
+    schedulePersist()
+  }, [sessions, current?.id, loaded, schedulePersist])
+
+  // Leaving the page mid-stream: keep what was received and stop the generation.
+  useEffect(
+    () => () => {
+      if (loadedRef.current) persistNow()
+      abortRef.current?.abort()
+    },
+    [persistNow],
+  )
+
+  // Throttled paint + slower recovery snapshot; both target the session captured at send time.
+  const publishStream = useCallback(() => {
+    if (uiTimerRef.current === null) {
+      uiTimerRef.current = window.setTimeout(() => {
+        uiTimerRef.current = null
+        const s = streamRef.current
+        if (s) setStreamView({ sessionId: s.sessionId, content: s.acc.content, reasoning: s.acc.reasoning })
+      }, STREAM_UI_MS)
+    }
+    if (saveTimerRef.current === null) {
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null
+        const s = streamRef.current
+        // Recovery snapshot only: React state stays untouched while tokens arrive.
+        if (s) persistSessions(applyAssistantAcc(sessionsRef.current, s.sessionId, s.acc))
+      }, STREAM_SAVE_MS)
+    }
+  }, [persistSessions])
+
+  const flushStream = useCallback(() => {
+    if (uiTimerRef.current !== null) {
+      window.clearTimeout(uiTimerRef.current)
+      uiTimerRef.current = null
+    }
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+  }, [])
 
   const toggleSessions = () => {
     setShowSessions((v) => {
@@ -212,24 +298,6 @@ export default function ChatPage() {
     void deleteImage(id).catch(() => {})
   }
 
-  const updateAssistant = (sessionId: string, acc: ChatAcc) => {
-    setSessions((ss) =>
-      ss.map((s) =>
-        s.id === sessionId
-          ? {
-              ...s,
-              updatedAt: Date.now(),
-              messages: s.messages.map((m, i) =>
-                i === s.messages.length - 1
-                  ? { ...m, content: acc.content, reasoning: acc.reasoning || undefined, finishReason: acc.finishReason, usage: acc.usage ?? m.usage }
-                  : m,
-              ),
-            }
-          : s,
-      ),
-    )
-  }
-
   const send = async () => {
     if (!current || busy || (!draft.trim() && pending.length === 0)) return
     const sessionId = current.id
@@ -284,6 +352,9 @@ export default function ChatPage() {
     const ctrl = new AbortController()
     abortRef.current = ctrl
     let acc = emptyChatAcc()
+    streamRef.current = { sessionId, acc }
+    setStreamView({ sessionId, content: '', reasoning: '' })
+    let persistAcc: ChatAcc | null = acc
     try {
       const body: Record<string, unknown> = {
         messages,
@@ -301,29 +372,38 @@ export default function ChatPage() {
           continue
         }
         acc = reduceChatChunk(acc, chunk)
-        updateAssistant(sessionId, acc)
+        streamRef.current = { sessionId, acc }
+        publishStream()
       }
     } catch (e) {
       if (ctrl.signal.aborted) {
-        acc = { ...acc, finishReason: 'abort' }
-        updateAssistant(sessionId, acc)
+        persistAcc = { ...acc, finishReason: 'abort' }
       } else {
         toast.error(describeError(e))
         if (!acc.content && !acc.reasoning) {
-          setSessions((ss) =>
-            ss.map((s) =>
-              s.id === sessionId
-                ? { ...s, messages: s.messages.filter((_, i) => i !== s.messages.length - 1) }
-                : s,
-            ),
+          persistAcc = null
+          const rolledBack = sessionsRef.current.map((s) =>
+            s.id === sessionId ? { ...s, messages: s.messages.filter((_, i) => i !== s.messages.length - 1) } : s,
           )
+          sessionsRef.current = rolledBack
+          setSessions(rolledBack)
           setDraft(draftSnapshot)
           setPending(pendingSnapshot)
         } else {
-          updateAssistant(sessionId, { ...acc, finishReason: acc.finishReason ?? 'error' })
+          persistAcc = { ...acc, finishReason: acc.finishReason ?? 'error' }
         }
       }
     } finally {
+      flushStream()
+      streamRef.current = null
+      setStreamView(null)
+      // Flush the final accumulated response before persisting it.
+      if (persistAcc) {
+        const final = applyAssistantAcc(sessionsRef.current, sessionId, persistAcc)
+        sessionsRef.current = final
+        setSessions(final)
+      }
+      persistNow()
       setBusy(false)
       abortRef.current = null
     }
@@ -414,7 +494,11 @@ export default function ChatPage() {
         ) : (
           <>
             <div className="flex min-h-0 flex-1 flex-col">
-              <ChatThread messages={current.messages} markdown={markdown} busy={busy} />
+              <ChatThread
+                messages={overlayStream(current.messages, streamView?.sessionId === current.id ? streamView : null)}
+                markdown={markdown}
+                busy={busy && streamView?.sessionId === current.id}
+              />
             </div>
             {!modelName ? (
               <Alert>

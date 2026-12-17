@@ -114,11 +114,184 @@ export function fitForModelBytes(
   sizeBytes: number | null | undefined,
   budget: MemoryBudget,
 ): ModelFit {
-  if (sizeBytes === null || sizeBytes === undefined || budget.totalUsableBytes === null) return 'unknown'
-  const resident = sizeBytes * WEIGHT_OVERHEAD
-  if (budget.gpuUsableBytes !== null && resident <= budget.gpuUsableBytes) return 'fits'
-  if (resident <= budget.totalUsableBytes) return 'offload'
-  return 'too-big'
+  return fitDetailsForBytes(sizeBytes, budget).fit
+}
+
+export interface FitDetails {
+  fit: ModelFit
+  /** Weight bytes after the resident overhead; null when the size is unknown. */
+  residentBytes: number | null
+  /** Bytes that spill to system RAM for CPU offload (0 when it fits the GPU); null when unknown. */
+  offloadBytes: number | null
+  /** Bytes over the GPU + RAM budget (0 when it fits somewhere); null when unknown. */
+  overBytes: number | null
+}
+
+/**
+ * Fit plus the numbers behind it: how much weight memory is resident, how much spills to
+ * RAM for CPU offload, or how far over the GPU + RAM budget it is.
+ */
+export function fitDetailsForBytes(
+  sizeBytes: number | null | undefined,
+  budget: MemoryBudget,
+): FitDetails {
+  if (sizeBytes === null || sizeBytes === undefined || budget.totalUsableBytes === null) {
+    return { fit: 'unknown', residentBytes: null, offloadBytes: null, overBytes: null }
+  }
+  const residentBytes = sizeBytes * WEIGHT_OVERHEAD
+  if (budget.gpuUsableBytes !== null && residentBytes <= budget.gpuUsableBytes) {
+    return { fit: 'fits', residentBytes, offloadBytes: 0, overBytes: 0 }
+  }
+  if (residentBytes <= budget.totalUsableBytes) {
+    return { fit: 'offload', residentBytes, offloadBytes: residentBytes - (budget.gpuUsableBytes ?? 0), overBytes: 0 }
+  }
+  return { fit: 'too-big', residentBytes, offloadBytes: null, overBytes: residentBytes - budget.totalUsableBytes }
+}
+
+import { isRecord } from './utils'
+
+/** Architecture shape needed to size the KV cache. */
+export interface KvShape {
+  layers: number
+  kvHeads: number
+  headDim: number
+}
+
+/** Context-aware memory classes, best first. None of them guarantees a configuration will load. */
+export type MemoryFitClass = 'performance_optimal' | 'context_fit' | 'weights_fit' | 'insufficient' | 'unknown'
+
+export interface ContextFitInput {
+  /** Model weight file bytes (measured from the repo tree); null/undefined when unknown. */
+  weightsBytes: number | null | undefined
+  budget: MemoryBudget
+  /** Layers/KV heads/head dim from the model config; null/undefined when metadata is missing. */
+  shape?: KvShape | null
+  /** Requested context length in tokens (max_seq_len). */
+  contextLength?: number
+  /** Concurrent sequences: each owns a KV cache, the weights are shared. */
+  sequences?: number
+  /** KV cache precision: FP16 default, Q8/Q6/Q4, or a "k,v" bit pair. */
+  cacheMode?: unknown
+  /** Extra headroom on top of the budget (0.9 = require 10% free). Defaults to 0.9. */
+  safetyMargin?: number
+  /** Estimated activation bytes per sequence; defaults to a small fraction of the weights. */
+  activationBytesPerSequence?: number
+}
+
+export interface ContextFitDetails {
+  fit: MemoryFitClass
+  /** Resident weight bytes (file size × WEIGHT_OVERHEAD, counted once for all sequences); null when unknown. */
+  weightsBytes: number | null
+  /** KV cache bytes for contextLength × sequences; null when the shape or context is missing. */
+  kvCacheBytes: number | null
+  /** Estimated activation bytes for all sequences; null when weights are unknown. */
+  activationBytes: number | null
+  /** Total required bytes (weights + KV + activations); null when weights are unknown. */
+  requiredBytes: number | null
+  /** Bytes that cannot stay on the GPU; null when VRAM is unknown. */
+  offloadBytes: number | null
+  /** GPU bytes available after the safety margin; null when VRAM is unknown. */
+  gpuAvailableBytes: number | null
+  /** GPU + CPU bytes available after the safety margin; null when nothing is known. */
+  totalAvailableBytes: number | null
+  /** Where each number comes from; only the weight file size is measured. */
+  sources: { weights: 'measured'; kvCache: 'estimated' | 'unavailable'; activation: 'estimated' }
+}
+
+const DEFAULT_SAFETY_MARGIN = 0.9
+const ACTIVATION_WEIGHT_FRACTION = 0.03
+const ACTIVATION_MIN_PER_SEQ_BYTES = 256 * 1024 ** 2
+
+function validShape(shape: KvShape | null | undefined): shape is KvShape {
+  return !!shape && shape.layers > 0 && shape.kvHeads > 0 && shape.headDim > 0
+}
+
+/**
+ * Context-aware fit: weights (shared by sequences, counted once) + KV cache
+ * (per sequence) + estimated activations, checked against the GPU and GPU+RAM
+ * budgets with an extra safety margin. Everything except the weight file size
+ * is an estimate, so a positive class is a hint, never a guarantee it loads.
+ */
+export function contextFitForBytes(input: ContextFitInput): ContextFitDetails {
+  const margin =
+    typeof input.safetyMargin === 'number' && Number.isFinite(input.safetyMargin)
+      ? Math.min(1, Math.max(0, input.safetyMargin))
+      : DEFAULT_SAFETY_MARGIN
+  const gpuAvailableBytes = input.budget.gpuUsableBytes === null ? null : input.budget.gpuUsableBytes * margin
+  const totalAvailableBytes = input.budget.totalUsableBytes === null ? null : input.budget.totalUsableBytes * margin
+  const weightsBytes =
+    typeof input.weightsBytes === 'number' && input.weightsBytes > 0 ? input.weightsBytes * WEIGHT_OVERHEAD : null
+  const sequences = Math.max(1, Math.floor(input.sequences ?? 1))
+  const contextLength = input.contextLength ?? 0
+
+  const kvPerToken = validShape(input.shape)
+    ? kvBytesPerToken(input.shape.layers, input.shape.kvHeads, input.shape.headDim, input.cacheMode)
+    : null
+  const kvCacheBytes = kvPerToken !== null && contextLength > 0 ? kvPerToken * contextLength * sequences : null
+  const activationBytes =
+    weightsBytes === null
+      ? null
+      : (input.activationBytesPerSequence ??
+          Math.max(ACTIVATION_MIN_PER_SEQ_BYTES, weightsBytes * ACTIVATION_WEIGHT_FRACTION)) * sequences
+  const sources = {
+    weights: 'measured' as const,
+    kvCache: kvCacheBytes === null ? ('unavailable' as const) : ('estimated' as const),
+    activation: 'estimated' as const,
+  }
+
+  if (weightsBytes === null || totalAvailableBytes === null) {
+    return {
+      fit: 'unknown', weightsBytes, kvCacheBytes, activationBytes, requiredBytes: null, offloadBytes: null,
+      gpuAvailableBytes, totalAvailableBytes, sources,
+    }
+  }
+
+  const requiredBytes = weightsBytes + (kvCacheBytes ?? 0) + (activationBytes ?? 0)
+  const offloadBytes = gpuAvailableBytes === null ? null : Math.max(0, requiredBytes - gpuAvailableBytes)
+  const fit: MemoryFitClass =
+    weightsBytes > totalAvailableBytes
+      ? 'insufficient'
+      : kvCacheBytes === null || requiredBytes > totalAvailableBytes
+        ? 'weights_fit'
+        : gpuAvailableBytes !== null && requiredBytes <= gpuAvailableBytes
+          ? 'performance_optimal'
+          : 'context_fit'
+  return { fit, weightsBytes, kvCacheBytes, activationBytes, requiredBytes, offloadBytes, gpuAvailableBytes, totalAvailableBytes, sources }
+}
+
+export interface ArchitectureInfo {
+  shape: KvShape | null
+  /** Model max context in tokens (max_position_embeddings and friends); null when missing. */
+  contextLength: number | null
+  /** Weight dtype from the config (e.g. bfloat16); null when missing. */
+  dtype: string | null
+}
+
+function positive(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+}
+
+/**
+ * Reads layers/KV heads/head dim, max context and weight dtype from a HF config.json.
+ * Multimodal configs keep the language model under text_config; missing fields stay null.
+ */
+export function architectureFromConfig(config: Record<string, unknown> | null | undefined): ArchitectureInfo {
+  const text = config && isRecord(config.text_config) ? config.text_config : (config ?? {})
+  const layers = positive(text.num_hidden_layers) ?? positive(text.n_layer) ?? positive(text.num_layers)
+  const heads = positive(text.num_attention_heads) ?? positive(text.n_head)
+  const kvHeads = positive(text.num_key_value_heads) ?? heads
+  const hidden = positive(text.hidden_size) ?? positive(text.n_embd)
+  const headDim = positive(text.head_dim) ?? (heads !== null && hidden !== null ? hidden / heads : null)
+  const shape = layers !== null && kvHeads !== null && headDim !== null ? { layers, kvHeads, headDim } : null
+  const contextLength =
+    positive(text.max_position_embeddings) ??
+    positive(text.max_seq_len) ??
+    positive(text.seq_length) ??
+    positive(text.n_ctx) ??
+    positive(config?.max_position_embeddings) ??
+    positive(config?.max_seq_len)
+  const rawDtype = text.torch_dtype ?? text.dtype ?? config?.torch_dtype ?? config?.dtype
+  return { shape, contextLength, dtype: typeof rawDtype === 'string' ? rawDtype : null }
 }
 
 export interface RankableModel {

@@ -60,6 +60,18 @@ export async function apiText(path: string, opts: ApiOpts = {}): Promise<string>
   return res.text()
 }
 
+const SSE_BLOCK_SEP = /\r\n\r\n|\n\n|\r\r/
+
+/** Data field of one SSE block: data: lines joined with \n per spec; null when the block has none. */
+function sseBlockData(block: string): string | null {
+  const data: string[] = []
+  for (const line of block.split(/\r\n|\r|\n/)) {
+    if (!line.startsWith('data:')) continue
+    data.push(line.slice(5).replace(/^ /, ''))
+  }
+  return data.length ? data.join('\n') : null
+}
+
 // Yields the data field of each SSE block split on blank lines; multi-line
 // data: fields join with \n per SSE spec. [DONE] passes through untouched.
 export async function* sseData(res: Response): AsyncGenerator<string> {
@@ -67,20 +79,35 @@ export async function* sseData(res: Response): AsyncGenerator<string> {
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let match: RegExpExecArray | null
-    while ((match = /\r\n\r\n|\n\n|\r\r/.exec(buffer))) {
-      const block = buffer.slice(0, match.index)
-      buffer = buffer.slice(match.index + match[0].length)
-      const data = block
-        .split(/\r\n|\r|\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).replace(/^ /, ''))
-      if (data.length) yield data.join('\n')
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) {
+        // Flush: a multi-byte character may straddle the last chunk.
+        buffer += decoder.decode()
+        break
+      }
+      buffer += decoder.decode(value, { stream: true })
+      let match: RegExpExecArray | null
+      while ((match = SSE_BLOCK_SEP.exec(buffer))) {
+        const block = buffer.slice(0, match.index)
+        buffer = buffer.slice(match.index + match[0].length)
+        const data = sseBlockData(block)
+        if (data !== null) yield data
+      }
     }
+    // EOF without a trailing blank line: keep the last event instead of dropping tokens.
+    const tail = sseBlockData(buffer)
+    if (tail !== null) yield tail
+  } finally {
+    // Early exit ([DONE], consumer break) or failure: close the connection and
+    // always release the lock.
+    try {
+      await reader.cancel()
+    } catch {
+      // already errored or closed
+    }
+    reader.releaseLock()
   }
 }
 

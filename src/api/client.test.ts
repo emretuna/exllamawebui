@@ -32,6 +32,73 @@ describe('sseData', () => {
   it('joins multi-line data fields', async () => {
     expect(await collect(sseResponse('data: line1\ndata: line2\n\n'))).toEqual(['line1\nline2'])
   })
+  it('yields nothing for an empty body', async () => {
+    expect(await collect(sseResponse(''))).toEqual([])
+  })
+  it('keeps the final event when the stream ends without a blank line', async () => {
+    expect(await collect(sseResponse('data: {"a":1}\n\ndata: [DONE]'))).toEqual(['{"a":1}', '[DONE]'])
+  })
+  it('flushes the decoder at EOF so a multi-byte character split across chunks survives', async () => {
+    const text = 'data: {"t":"héllo"}\n\n'
+    const bytes = new TextEncoder().encode(text)
+    const cut = new TextEncoder().encode(text.slice(0, text.indexOf('é'))).length + 1 // mid-é
+    const res = new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(bytes.slice(0, cut))
+          c.enqueue(bytes.slice(cut))
+          c.close()
+        },
+      }),
+    )
+    expect(await collect(res)).toEqual(['{"t":"héllo"}'])
+  })
+  it('keeps streaming past malformed or data-less events', async () => {
+    expect(await collect(sseResponse('data: not json\n\nevent: ping\n\ndata: {"ok":1}\n\n'))).toEqual(['not json', '{"ok":1}'])
+  })
+  it('cancels the reader on early exit ([DONE]) and releases the lock', async () => {
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('data: [DONE]\n\n'))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const out: string[] = []
+    for await (const d of sseData(new Response(stream))) {
+      out.push(d)
+      break
+    }
+    expect(out).toEqual(['[DONE]'])
+    expect(cancelled).toBe(true)
+    expect(stream.locked).toBe(false)
+  })
+  it('propagates a user cancellation (AbortError) and still releases the lock', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('data: x\n\n'))
+      },
+      pull(c) {
+        c.error(new DOMException('The operation was aborted.', 'AbortError'))
+      },
+    })
+    await expect(collect(new Response(stream))).rejects.toMatchObject({ name: 'AbortError' })
+    expect(stream.locked).toBe(false)
+  })
+  it('surfaces a network interruption', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('data: x\n\n'))
+      },
+      pull(c) {
+        c.error(new TypeError('fetch failed'))
+      },
+    })
+    await expect(collect(new Response(stream))).rejects.toThrow('fetch failed')
+    expect(stream.locked).toBe(false)
+  })
 })
 
 describe('api error mapping', () => {

@@ -46,6 +46,40 @@ export function buildChatMessages(
   return out
 }
 
+/** Live stream overlaid on the last message for display only; never written to storage. */
+export function overlayStream(
+  messages: readonly ChatMsg[],
+  view: { content: string; reasoning: string } | null,
+): ChatMsg[] {
+  if (!view) return messages as ChatMsg[]
+  return messages.map((m, i) =>
+    i === messages.length - 1
+      ? { ...m, content: view.content, reasoning: view.reasoning || undefined }
+      : m,
+  )
+}
+
+/**
+ * Fold an accumulated stream result into its session's last assistant message.
+ * Targets the session by id, so switching chats mid-generation cannot cross-append,
+ * and leaves a session whose last message is not an assistant message untouched.
+ */
+export function applyAssistantAcc(sessions: readonly ChatSession[], sessionId: string, acc: ChatAcc): ChatSession[] {
+  return sessions.map((s) =>
+    s.id !== sessionId
+      ? s
+      : {
+          ...s,
+          updatedAt: Date.now(),
+          messages: s.messages.map((m, i) =>
+            i === s.messages.length - 1 && m.role === 'assistant'
+              ? { ...m, content: acc.content, reasoning: acc.reasoning || undefined, finishReason: acc.finishReason, usage: acc.usage ?? m.usage }
+              : m,
+          ),
+        },
+  )
+}
+
 export function reduceChatChunk(acc: ChatAcc, chunk: ChatStreamChunk): ChatAcc {
   const err = chunk.error
   if (err) {
